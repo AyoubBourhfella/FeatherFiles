@@ -12,7 +12,6 @@ import CryptoKit
 /// WHERE THEY GO: Application Support/rustyfiles/addons/<id>/<version>/, with installed.json
 /// beside the versions naming the one in use. An update unpacks the new version next to the old
 /// one and then switches installed.json, so a failed update leaves the old one working.
-/// RF_ADDONS_MANIFEST names another list (a URL or a file) for testing.
 enum Addons {
     static let manifestURL = URL(string: "https://raw.githubusercontent.com/gelenmedya/rustyfiles/main/addons.json")!
     #if arch(x86_64)
@@ -45,21 +44,51 @@ enum Addons {
             .appendingPathComponent("rustyfiles", isDirectory: true).appendingPathComponent("addons", isDirectory: true)
     }
 
+    /// Whether `id` is a safe plain folder name.
+    static func validID(_ id: String) -> Bool {
+        !id.isEmpty && id.count <= 64 && id.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-" || $0 == "_") }
+    }
+
+    /// Whether `v` is a safe plain version folder name (no path traversal).
+    static func validVersion(_ v: String) -> Bool {
+        !v.isEmpty
+            && v.count <= 64
+            && v.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "." || $0 == "-" || $0 == "_") }
+            && v.split(separator: ".", omittingEmptySubsequences: false).allSatisfy { !$0.isEmpty }
+    }
+
+    /// Whether `p` is a safe relative path inside the version directory.
+    static func validProgramPath(_ p: String) -> Bool {
+        !p.isEmpty
+            && !p.hasPrefix("/")
+            && !p.contains("\\")
+            && !p.contains(":")
+            && p.split(separator: "/", omittingEmptySubsequences: false).allSatisfy { !$0.isEmpty && $0 != "." && $0 != ".." }
+    }
+
+    /// Whether `url` uses HTTPS.
+    static func isHTTPS(_ url: URL) -> Bool {
+        url.scheme?.lowercased() == "https"
+    }
+
     /// The add-on list. Blocks: off the main thread.
     static func list() throws -> [Info] {
-        let source = ProcessInfo.processInfo.environment["RF_ADDONS_MANIFEST"]
-        let url = source.map { $0.hasPrefix("http") ? URL(string: $0)! : URL(fileURLWithPath: $0) } ?? manifestURL
-        let data = try fetch(url)
+        let data = try fetch(manifestURL)
         return try JSONDecoder().decode(Manifest.self, from: data).addons
     }
 
     /// The installed version of `id` and its program, if it is installed.
     static func installed(_ id: String) -> (version: String, program: URL)? {
+        guard validID(id) else { return nil }
         let dir = root.appendingPathComponent(id, isDirectory: true)
         guard let data = try? Data(contentsOf: dir.appendingPathComponent("installed.json")),
-            let i = try? JSONDecoder().decode(Installed.self, from: data)
+            let i = try? JSONDecoder().decode(Installed.self, from: data),
+            validVersion(i.version),
+            validProgramPath(i.program)
         else { return nil }
-        let program = dir.appendingPathComponent(i.version).appendingPathComponent(i.program)
+        let versionDir = dir.appendingPathComponent(i.version, isDirectory: true)
+        let program = versionDir.appendingPathComponent(i.program)
+        guard program.resolvingSymlinksInPath().pathComponents.starts(with: versionDir.resolvingSymlinksInPath().pathComponents) else { return nil }
         return FileManager.default.isExecutableFile(atPath: program.path) ? (i.version, program) : nil
     }
 
@@ -78,7 +107,10 @@ enum Addons {
 
     /// Downloads, checks and unpacks `info`, then makes it the version in use. Blocks.
     static func install(_ info: Info, progress: @escaping @Sendable (UInt64, UInt64) -> Void) throws {
-        guard let file = info.file, let url = URL(string: file.url) else {
+        guard validID(info.id), validVersion(info.version) else {
+            throw FileOps.Failure(message: String(localized: "The add-on list contains an invalid add-on id or version."))
+        }
+        guard let file = info.file, let url = URL(string: file.url), isHTTPS(url) else {
             throw FileOps.Failure(message: String(localized: "\(info.name) is not available for this Mac yet."))
         }
         let data = try fetch(url, progress: progress, expected: file.size ?? 0)
@@ -107,7 +139,11 @@ enum Addons {
             if u.lastPathComponent == info.id, fm.isExecutableFile(atPath: u.path) {
                 // by path components of the resolved paths: the walker may give /private/var/… for /var/…
                 let base = target.resolvingSymlinksInPath().pathComponents
-                program = u.resolvingSymlinksInPath().pathComponents.dropFirst(base.count).joined(separator: "/")
+                let resolved = u.resolvingSymlinksInPath().pathComponents
+                guard resolved.starts(with: base), resolved.count > base.count else { continue }
+                let rel = resolved.dropFirst(base.count).joined(separator: "/")
+                guard validProgramPath(rel) else { continue }
+                program = rel
                 break
             }
         }
@@ -123,13 +159,14 @@ enum Addons {
     }
 
     static func remove(_ id: String) {
+        guard validID(id) else { return }
         if id == HyperDownload.id { HyperDownload.unregisterBrowserHost() }
         try? FileManager.default.removeItem(at: root.appendingPathComponent(id, isDirectory: true))
     }
 
     /// A URL's body, with progress for a big one. Blocks.
     private static func fetch(_ url: URL, progress: (@Sendable (UInt64, UInt64) -> Void)? = nil, expected: UInt64 = 0) throws -> Data {
-        if url.isFileURL { return try Data(contentsOf: url) }
+        guard isHTTPS(url) else { throw URLError(.unsupportedURL) }
         let done = DispatchSemaphore(value: 0)
         nonisolated(unsafe) var result: Result<Data, Error> = .failure(URLError(.unknown))
         let task = URLSession.shared.dataTask(with: url) { data, response, error in

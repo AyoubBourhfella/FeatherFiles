@@ -33,8 +33,8 @@ pub fn quitting() -> bool {
 
 fn labels() -> rf_win::tray::Labels {
     rf_win::tray::Labels {
-        tooltip: "rustyfiles".into(),
-        open: t!("rustyfiles'ı aç").into(),
+        tooltip: "FeatherFiles".into(),
+        open: t!("FeatherFiles'ı aç").into(),
         new_window: t!("Yeni pencere").into(),
         settings: t!("Ayarlar").into(),
         quit: t!("Çıkış").into(),

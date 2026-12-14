@@ -9,8 +9,6 @@
 //! WHERE THEY GO. `<local data>\addons\<id>\<version>\` (local data: `%LOCALAPPDATA%\rustyfiles`, or the portable copy's own
 //! `data` folder), with `<local data>\addons\<id>\installed.json` naming the version that is in use. An update unpacks the new
 //! version beside the old one and then switches `installed.json`, so a failed update leaves the old one working.
-//!
-//! `RUSTYFILES_ADDONS_MANIFEST` names another list (a URL, or a file path) for testing.
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -18,7 +16,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-pub const MANIFEST_URL: &str = "https://raw.githubusercontent.com/gelenmedya/rustyfiles/main/addons.json";
+pub const MANIFEST_URL: &str = "https://raw.githubusercontent.com/AyoubBourhfella/FeatherFiles/main/addons.json";
 
 #[derive(Clone, Debug, Deserialize)]
 pub struct Manifest {
@@ -223,11 +221,15 @@ fn agent_with(body_limit: std::time::Duration) -> ureq::Agent {
     config.build().into()
 }
 
+pub(crate) fn is_https_url(url: &str) -> bool {
+    url.starts_with("https://")
+}
+
 /// The proxy the user's own traffic goes through, if there is one. ureq reads only the environment on its own (issue 1477: with
 /// a global proxy on, the add-on list still ended in "timeout: connect", because that proxy lives in Windows' settings). The
 /// environment still comes first (ALL_PROXY, HTTPS_PROXY, HTTP_PROXY; a SOCKS5 URL passes as it is), as ureq would take it, so
 /// that Windows' system proxy from the registry never overrides it.
-fn proxy() -> Option<ureq::Proxy> {
+pub(crate) fn proxy() -> Option<ureq::Proxy> {
     if let Some(from_env) = ureq::Proxy::try_from_env() {
         return Some(from_env);
     }
@@ -275,13 +277,21 @@ fn proxy_url(server: &str) -> Option<String> {
 
 /// Reads the list (blocking: call it off the UI thread).
 pub fn fetch_manifest() -> Result<Manifest, String> {
-    let from = std::env::var("RUSTYFILES_ADDONS_MANIFEST").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| MANIFEST_URL.to_string());
-    serde_json::from_slice(&read_source(&from)?).map_err(|e| e.to_string())
+    serde_json::from_slice(&read_source(MANIFEST_URL)?).map_err(|e| e.to_string())
 }
 
-/// The bytes of a list (a URL, or for testing a file path), at most 1 MB. Blocking. Shared with the themes list.
+/// The bytes of a list, at most 1 MB. Blocking. Shared with the themes list.
 pub(crate) fn read_source(from: &str) -> Result<Vec<u8>, String> {
-    if from.starts_with("http://") || from.starts_with("https://") {
+    #[cfg(not(test))]
+    let is_http = {
+        if !is_https_url(from) {
+            return Err("only https:// URLs are allowed".into());
+        }
+        true
+    };
+    #[cfg(test)]
+    let is_http = from.starts_with("http://") || from.starts_with("https://");
+    if is_http {
         let resp = agent().get(from).call().map_err(|e| e.to_string())?;
         if resp.status().as_u16() != 200 {
             return Err(format!("HTTP {}", resp.status().as_u16()));
@@ -290,7 +300,14 @@ pub(crate) fn read_source(from: &str) -> Result<Vec<u8>, String> {
         resp.into_body().into_reader().take(1 << 20).read_to_end(&mut v).map_err(|e| e.to_string())?;
         Ok(v)
     } else {
-        std::fs::read(from).map_err(|e| format!("{from}: {e}"))
+        #[cfg(test)]
+        {
+            std::fs::read(from).map_err(|e| format!("{from}: {e}"))
+        }
+        #[cfg(not(test))]
+        {
+            Err("only https:// URLs are allowed".into())
+        }
     }
 }
 
@@ -377,20 +394,31 @@ pub(crate) fn download(url: &str, to: &Path, total: u64, progress: &dyn Fn(u64),
 
 /// [`download`] with the time one request may take (the tests use a short one).
 fn download_within(body_limit: std::time::Duration, url: &str, to: &Path, total: u64, progress: &dyn Fn(u64), cancelled: &dyn Fn() -> bool) -> Result<String, String> {
+    #[cfg(not(test))]
+    if !is_https_url(url) {
+        return Err("only https:// URLs are allowed".into());
+    }
     let out = std::fs::File::create(to).map_err(|e| format!("{}: {e}", to.display()))?;
     let mut sink = Sink { out, hash: Sha256::new(), done: 0, progress };
-    if !(url.starts_with("http://") || url.starts_with("https://")) {
-        let mut reader = std::fs::File::open(url).map_err(|e| format!("{url}: {e}"))?;
-        let mut buf = vec![0u8; 256 * 1024];
-        loop {
-            if cancelled() {
-                return Err("cancelled".into());
+    #[cfg(test)]
+    let is_http = url.starts_with("http://") || url.starts_with("https://");
+    #[cfg(not(test))]
+    let is_http = true;
+    if !is_http {
+        #[cfg(test)]
+        {
+            let mut reader = std::fs::File::open(url).map_err(|e| format!("{url}: {e}"))?;
+            let mut buf = vec![0u8; 256 * 1024];
+            loop {
+                if cancelled() {
+                    return Err("cancelled".into());
+                }
+                let n = reader.read(&mut buf).map_err(|e| e.to_string())?;
+                if n == 0 {
+                    break;
+                }
+                sink.take(&buf[..n])?;
             }
-            let n = reader.read(&mut buf).map_err(|e| e.to_string())?;
-            if n == 0 {
-                break;
-            }
-            sink.take(&buf[..n])?;
         }
     } else {
         let mut dry = 0u32;
@@ -749,5 +777,13 @@ mod tests {
         assert!(installed("demo").is_none());
         unsafe { std::env::remove_var("RUSTYFILES_CONFIG_DIR") };
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn only_https_urls_are_allowed() {
+        assert!(is_https_url("https://github.com/gelenmedya/rustyfiles"));
+        assert!(!is_https_url("http://github.com/gelenmedya/rustyfiles"));
+        assert!(!is_https_url("file:///etc/passwd"));
+        assert!(!is_https_url(r"C:\test.zip"));
     }
 }

@@ -1,12 +1,7 @@
 //! Settings > Eklentiler, the store: the add-ons rustyfiles can install (`addons.rs`), each with its version, licence and source, and Install,
-//! Update and Remove. The list is read when the page is first shown (and with "Yeniden dene" after a failure); an install runs on a
-//! thread of its own and says how far it is.
-//!
-//! UPDATES (the user, 2026-12-08: "addons'larda otomatik güncelleme, güncelleme denetleme"). The list is also read in the background,
-//! half a minute after the start and then every six hours ([`start_checks`]). A newer version of an installed add-on is shown in the
-//! status bar, where one click updates it; with "Eklentileri kendiliğinden güncelle" (off by default) it is installed by itself, once
-//! HyperDownload is not downloading anything. An update stops the running add-on first and starts it again after ([`install_blocking`]),
-//! so the new version is the one that runs.
+//! Update and Remove. The list is read when the page is first shown (and with "Yeniden dene" after a failure); an install or update
+//! runs on a thread of its own and says how far it is. An update stops the running add-on first and starts it again after
+//! ([`install_blocking`]), so the new version is the one that runs.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -158,107 +153,6 @@ pub(crate) fn install_blocking(info: &AddonInfo, progress: &dyn Fn(u64, u64), ca
     r
 }
 
-/// Whether a list of downloads (HyperDownload's `aria2.tellActive`) has one still downloading. A torrent that is complete and only
-/// seeds does not count. Pure.
-fn downloading(active: &[serde_json::Value]) -> bool {
-    let num = |v: &serde_json::Value| v.as_str().and_then(|s| s.parse::<u64>().ok()).or_else(|| v.as_u64()).unwrap_or(0);
-    active.iter().any(|d| {
-        let total = num(&d["totalLength"]);
-        total == 0 || num(&d["completedLength"]) < total
-    })
-}
-
-/// Whether HyperDownload is downloading something now. Blocking.
-fn hd_busy() -> bool {
-    crate::hyperdownload::running()
-        .and_then(|rpc| rpc.call("aria2.tellActive", vec![]).ok())
-        .and_then(|v| v.as_array().cloned())
-        .is_some_and(|list| downloading(&list))
-}
-
-/// The installed add-ons the list has a newer version of, for this processor.
-fn updates_in(m: &Manifest) -> Vec<AddonInfo> {
-    m.addons
-        .iter()
-        .filter(|i| i.file().is_some() && addons::installed(&i.id).is_some_and(|h| addons::newer(&i.version, &h.version)))
-        .cloned()
-        .collect()
-}
-
-/// The updates the last background check found, until they are installed (the status bar offers them).
-static WAITING: std::sync::Mutex<Vec<AddonInfo>> = std::sync::Mutex::new(Vec::new());
-
-/// The first add-on update waiting, as "HyperDownload 0.3.0", for the status bar.
-pub fn update_waiting() -> Option<String> {
-    WAITING.lock().ok()?.first().map(|i| format!("{} {}", i.name, i.version))
-}
-
-/// Starts the background checks for add-on updates. (A test copy with its own `RUSTYFILES_CONFIG_DIR` has its own add-ons there,
-/// so it checks and updates only those; `RUSTYFILES_ADDONS_MANIFEST` gives it a list of its own.)
-pub fn start_checks(cx: &mut App) {
-    cx.spawn(async move |cx| {
-        cx.background_executor().timer(std::time::Duration::from_secs(30)).await;
-        loop {
-            if addons::installed(crate::hyperdownload::ID).is_some() {
-                if let Ok(m) = cx.background_spawn(async { addons::fetch_manifest() }).await {
-                    let ups = updates_in(&m);
-                    let auto = cx.update(|cx| {
-                        // the page shows what was read now (and its Update button)
-                        state(cx).manifest = Some(Ok(m));
-                        cx.global::<crate::settings::Settings>().addons_auto_update
-                    });
-                    *WAITING.lock().unwrap() = ups.clone();
-                    let _ = cx.update(|cx| cx.refresh_windows());
-                    if auto {
-                        for info in ups {
-                            // only while nothing is downloading; otherwise at the next check
-                            if !cx.background_spawn(async { hd_busy() }).await {
-                                let _ = cx.update(|cx| update_now(info, cx));
-                            }
-                        }
-                    }
-                }
-            }
-            cx.background_executor().timer(std::time::Duration::from_secs(6 * 60 * 60)).await;
-        }
-    })
-    .detach();
-}
-
-/// The status bar's click: every waiting update is installed.
-pub fn update_waiting_now(cx: &mut App) {
-    let list = WAITING.lock().map(|w| w.clone()).unwrap_or_default();
-    for info in list {
-        update_now(info, cx);
-    }
-}
-
-/// Updates one add-on with a card in the Status Center that shows the download.
-fn update_now(info: AddonInfo, cx: &mut App) {
-    if state(cx).busy.contains_key(&info.id) {
-        return;
-    }
-    let title = format!("{} {} {}", t!("Eklenti güncelleniyor:"), info.name, info.version);
-    let id = info.id.clone();
-    let on_done: crate::status_center::OnDone = Box::new(move |ok, cx: &mut App| {
-        if ok {
-            if let Ok(mut w) = WAITING.lock() {
-                w.retain(|i| i.id != id);
-            }
-        }
-        cx.refresh_windows();
-    });
-    crate::status_center::start_with_id(
-        cx,
-        title,
-        move |t| {
-            let progress = |done: u64, total: u64| (t.on_progress)((total / 1024) as u32, (done / 1024) as u32, None);
-            install_blocking(&info, &progress, &|| t.cancel.load(Ordering::Relaxed)).map(|_| true).map_err(|e| anyhow::anyhow!(e))
-        },
-        Some(on_done),
-    );
-}
-
 fn install(info: AddonInfo, cx: &mut App) {
     let id = info.id.clone();
     let done = Arc::new(AtomicU64::new(0));
@@ -286,16 +180,10 @@ fn install(info: AddonInfo, cx: &mut App) {
     .detach();
     cx.spawn(async move |cx| {
         let (d, c) = (done.clone(), cancel.clone());
-        let installed_id = info.id.clone();
         let got = cx
             .background_spawn(async move { install_blocking(&info, &|n, _| d.store(n, Ordering::Relaxed), &|| c.load(Ordering::Relaxed)) })
             .await;
         cx.update(|cx| {
-            if got.is_ok() {
-                if let Ok(mut w) = WAITING.lock() {
-                    w.retain(|i| i.id != installed_id);
-                }
-            }
             let st = cx.global_mut::<State>();
             st.busy.remove(&id);
             if let Err(e) = got {
@@ -353,6 +241,9 @@ fn remove(id: String, cx: &mut App) {
 }
 
 fn open_url(url: String) {
+    if !addons::is_https_url(&url) {
+        return;
+    }
     std::thread::spawn(move || {
         let _ = rf_win::shell::open(std::path::Path::new(&url));
     });
@@ -1089,14 +980,6 @@ pub fn page(p: &Palette, cx: &mut App) -> Vec<AnyElement> {
         }
         Some(Ok(m)) => m.clone(),
     };
-    let auto = cx.global::<crate::settings::Settings>().addons_auto_update;
-    out.push(card(
-        p,
-        L::RefreshCw,
-        t!("Eklentileri kendiliğinden güncelle"),
-        Some(t!("Yeni sürüm çıkınca kendiliğinden kurulur; HyperDownload bir şey indiriyorsa indirme bitene kadar bekler. Kapalıyken yeni sürüm durum çubuğunda haber verilir.")),
-        crate::settings_view::switch("addons-auto-update", p, auto, move |_, cx| crate::settings::update(cx, |s| s.addons_auto_update = !auto)),
-    ));
     out.push(heading(p, t!("Eklentiler"), (!manifest.addons.is_empty()).then(|| manifest.addons.len().to_string())));
     if manifest.addons.is_empty() {
         out.push(notice(p, L::Package, t!("Şu an kurulabilecek bir eklenti yok."), Some(t!("Yeni eklentiler çıkınca burada görünür.")), None));
@@ -1129,7 +1012,7 @@ pub fn page(p: &Palette, cx: &mut App) -> Vec<AnyElement> {
 
 #[cfg(test)]
 mod tests {
-    use super::{ThemeFilter, ThemeInfo, downloading, matching_themes};
+    use super::{ThemeFilter, ThemeInfo, matching_themes};
     use serde_json::json;
 
     fn theme(name: &str, author: &str, appearance: Option<&str>) -> ThemeInfo {
@@ -1149,16 +1032,5 @@ mod tests {
         assert_eq!(matching_themes(&list, &hay, "", ThemeFilter::Light), vec![1, 2]);
         assert_eq!(matching_themes(&list, &hay, "NORD lee", ThemeFilter::All), vec![0]);
         assert!(matching_themes(&list, &hay, "nord", ThemeFilter::Light).is_empty());
-    }
-
-    /// An automatic update waits while something downloads, not while a finished torrent seeds.
-    #[test]
-    fn only_unfinished_downloads_hold_an_update() {
-        assert!(!downloading(&[]));
-        assert!(!downloading(&[json!({"totalLength": "100", "completedLength": "100"})]));
-        assert!(downloading(&[json!({"totalLength": "100", "completedLength": "40"})]));
-        // a magnet still looking for its metadata has no size yet
-        assert!(downloading(&[json!({"totalLength": "0", "completedLength": "0"})]));
-        assert!(downloading(&[json!({"totalLength": 100, "completedLength": 99})]));
     }
 }

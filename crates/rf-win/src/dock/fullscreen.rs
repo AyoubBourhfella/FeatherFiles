@@ -310,6 +310,33 @@ pub fn foreground() -> Option<Foreground> {
     }
 }
 
+/// Lightweight check for whether the active foreground window is running fullscreen
+/// (including exclusive Direct3D apps) without enumerating background windows.
+pub fn foreground_is_fullscreen() -> bool {
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
+    use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+
+    if exclusive_d3d() {
+        return true;
+    }
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        if hwnd.0.is_null() {
+            return false;
+        }
+        let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        if mon.0.is_null() {
+            return false;
+        }
+        let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if !GetMonitorInfoW(mon, &mut info).as_bool() {
+            return false;
+        }
+        let r = Rect::new(info.rcMonitor.left, info.rcMonitor.top, info.rcMonitor.right, info.rcMonitor.bottom);
+        is_fullscreen(window_info(hwnd).as_ref(), r)
+    }
+}
+
 /// Whether a full-screen application is in front on `monitor` right now.
 ///
 /// Designed for minimal CPU overhead (0ms, no full window enumeration):

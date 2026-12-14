@@ -524,6 +524,42 @@ pub(crate) fn activate_main_services(cx: &mut App) {
     // Ferry (off until the user turns it on): only the main process listens
     ferry::init(cx);
     cx.background_spawn(async { crate::admin_helper::check_version() }).detach();
+    cx.spawn(async move |cx| {
+        let mut last_trim = std::time::Instant::now();
+        loop {
+            cx.background_executor().timer(std::time::Duration::from_secs(5)).await;
+            if settings::game_mode_auto() {
+                let fs = cx.background_executor().spawn(async { rf_win::dock::fullscreen::foreground_is_fullscreen() }).await;
+                let was = settings::set_game_mode_active(fs);
+                if fs && !was {
+                    let _ = cx.update(|cx| {
+                        crate::image_cache::trim_shared_caches();
+                        crate::thumb_cache::clear_all(cx);
+                    });
+                    cx.background_executor().spawn(async { rf_win::memory::trim_working_set() }).await;
+                    last_trim = std::time::Instant::now();
+                    continue;
+                }
+            } else if settings::game_mode_active() {
+                settings::set_game_mode_active(false);
+            }
+
+            let ultra = settings::ultra_resource_mode();
+            let low = settings::low_resource_mode();
+            let interval = if ultra { 20 } else { 60 };
+            if (ultra || low) && last_trim.elapsed().as_secs() >= interval && !rf_win::window::app_in_front() {
+                if ultra {
+                    let _ = cx.update(|cx| {
+                        crate::image_cache::trim_shared_caches();
+                        crate::thumb_cache::clear_all(cx);
+                    });
+                }
+                cx.background_executor().spawn(async { rf_win::memory::trim_working_set() }).await;
+                last_trim = std::time::Instant::now();
+            }
+        }
+    })
+    .detach();
 }
 
 fn open_main_window_handle(
@@ -1181,7 +1217,7 @@ pub fn main() {
             if !background_start && !no_window {
                 crate::i18n::set(settings::Settings::load().language);
                 rf_win::single_instance::notice(
-                    "rustyfiles",
+                    "FeatherFiles",
                     t!("rustyfiles zaten yönetici olarak çalışıyor ve normal açılan bir rustyfiles ona ulaşamıyor. O pencereyi kullanın ya da onu kapatıp rustyfiles'ı yeniden açın."),
                 );
             }
@@ -1376,16 +1412,17 @@ pub fn main() {
         // updates from GitHub Releases (installed copies only)
         installer::set_beta_updates(cx.global::<settings::Settings>().beta_updates);
         installer::spawn_checks(cx, |cx| cx.refresh_windows());
-        // add-on updates: looked for in the background, offered in the status bar (or installed, when the user wants that)
-        if !bar_preview {
-            addons_page::start_checks(cx);
-        }
         // HyperDownload's browser registration, when an older rustyfiles wrote it without an extension id this one knows
         if std::env::var_os("RUSTYFILES_MULTI_INSTANCE").is_none() && !bar_preview {
             let _ = std::thread::Builder::new().name("hd-host".into()).spawn(hyperdownload::refresh_host_if_stale);
         }
-        // DirectLook ayrı süreç: önceden başlatılır ki ilk Boşluk beklemesin (testlerde değil)
-        if cx.global::<settings::Settings>().directlook_enabled && std::env::var_os("RUSTYFILES_MULTI_INSTANCE").is_none() && !bar_preview {
+        // DirectLook ayrı süreç: önceden başlatılır ki ilk Boşluk beklemesin (testlerde ve düşük kaynak modunda değil)
+        if cx.global::<settings::Settings>().directlook_enabled
+            && !cx.global::<settings::Settings>().low_resource_mode
+            && !cx.global::<settings::Settings>().ultra_resource_mode
+            && std::env::var_os("RUSTYFILES_MULTI_INSTANCE").is_none()
+            && !bar_preview
+        {
             look::ipc::send(look::ipc::Msg::Wake, true);
         }
         // "Safely remove" / eject: let go of a drive when Windows asks (see rf_win::removal)

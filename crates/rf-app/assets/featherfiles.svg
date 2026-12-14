@@ -1,0 +1,37 @@
+<!-- FeatherFiles logo: geometric slate folder with sky-blue feather quill. Fork of rustyfiles (MIT). -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 -52 1028 1028">
+  <defs>
+    <linearGradient id="ff-back" gradientUnits="userSpaceOnUse" x1="0" y1="0" x2="0" y2="800">
+      <stop offset="0" stop-color="#374357"/><stop offset="1" stop-color="#171D26"/>
+    </linearGradient>
+    <linearGradient id="ff-front" gradientUnits="userSpaceOnUse" x1="0" y1="160" x2="0" y2="920">
+      <stop offset="0" stop-color="#1E2734"/><stop offset="1" stop-color="#090D12"/>
+    </linearGradient>
+    <linearGradient id="ff-rim" gradientUnits="userSpaceOnUse" x1="0" y1="160" x2="0" y2="430">
+      <stop offset="0" stop-color="#7DD3FC" stop-opacity="0.28"/><stop offset="1" stop-color="#38BDF8" stop-opacity="0"/>
+    </linearGradient>
+    <radialGradient id="ff-glow" gradientUnits="userSpaceOnUse" cx="540" cy="510" r="350">
+      <stop offset="0" stop-color="#38BDF8" stop-opacity="0.26"/><stop offset="1" stop-color="#38BDF8" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="ff-vane" x1="0.15" y1="0.85" x2="0.9" y2="0.1">
+      <stop offset="0" stop-color="#0284C7"/>
+      <stop offset="0.52" stop-color="#38BDF8"/>
+      <stop offset="1" stop-color="#E0F2FE"/>
+    </linearGradient>
+    <linearGradient id="ff-quill" x1="0" y1="1" x2="1" y2="0">
+      <stop offset="0" stop-color="#E0F2FE"/>
+      <stop offset="1" stop-color="#FFFFFF"/>
+    </linearGradient>
+    <clipPath id="ff-clip">
+      <path d="M129 160h770c70.7 0 128 57.3 128 128v504c0 70.7-57.3 128-128 128H129C58.3 920 1 862.7 1 792V288c0-70.7 57.3-128 128-128z"/>
+    </clipPath>
+  </defs>
+  <path d="M129 0h158c35 0 65.5 12.6 90.5 37.5l14.3 14.3C416.7 76.7 447 89.3 482.3 89.3H899c70.7 0 128 57.3 128 128v574.7c0 70.7-57.3 128-128 128H129C58.3 920 1 862.7 1 792V128C1 57.3 58.3 0 129 0z" fill="url(#ff-back)"/>
+  <path d="M129 160h770c70.7 0 128 57.3 128 128v504c0 70.7-57.3 128-128 128H129C58.3 920 1 862.7 1 792V288c0-70.7 57.3-128 128-128z" fill="url(#ff-front)"/>
+  <rect x="0" y="150" width="1028" height="780" fill="url(#ff-glow)" clip-path="url(#ff-clip)"/>
+  <path d="M129 160h770c70.7 0 128 57.3 128 128v504c0 70.7-57.3 128-128 128H129C58.3 920 1 862.7 1 792V288c0-70.7 57.3-128 128-128z" fill="none" stroke="url(#ff-rim)" stroke-width="5"/>
+  <!-- Geometric feather silhouette sweeping from lower-left quill stem to upper-right tip -->
+  <path d="M770 282C628 292 496 364 416 480l72 6-94 58c-22 36-38 74-48 114l-78 90c-9 10-8 25 2 34 10 9 25 8 34-2l70-80c42-10 82-28 118-52l62-98-14 68c122-82 204-202 230-336z" fill="url(#ff-vane)"/>
+  <!-- Crisp central rachis (shaft) line -->
+  <path d="M312 738L726 326" fill="none" stroke="url(#ff-quill)" stroke-width="26" stroke-linecap="round" opacity="0.92"/>
+</svg>

@@ -28,6 +28,7 @@ pub fn enable(exe: &str, classes_root: &str) -> anyhow::Result<()> {
     let cmd = format!("\"{exe}\" \"%1\"");
     set_command(&base, r"Folder\shell\open\command", &cmd)?;
     set_command(&base, r"Folder\shell\explore\command", &cmd)?;
+    set_command(&base, &format!(r"{WIN_E_CLSID}\shell\open\command"), &format!("\"{exe}\""))?;
     set_command(&base, &format!(r"{WIN_E_CLSID}\shell\opennewwindow\command"), &format!("\"{exe}\""))?;
     remove_archive_verbs(classes_root);
     register_app(exe, classes_root)
@@ -272,6 +273,7 @@ pub fn heal(current: &str, classes_root: &str) -> bool {
     }
     match registered_exe(classes_root) {
         Some(old) if !old.exists() => enable(current, classes_root).is_ok(),
+        Some(_) if !ours(classes_root, &format!(r"{WIN_E_CLSID}\shell\open")) => enable(current, classes_root).is_ok(),
         Some(_) => false,
         None if verb_command(classes_root, r"Folder\shell\explore").is_some_and(|c| c.to_lowercase().contains("rustyfiles")) => {
             enable(current, classes_root).is_ok()
@@ -379,6 +381,8 @@ mod tests {
         let root = format!(r"Software\rustyfiles-test-{}\Classes", std::process::id());
         enable(r"C:\x\rustyfiles.exe", &root).unwrap();
         assert!(is_enabled(&root));
+        let k = CURRENT_USER.open(format!(r"{root}\{WIN_E_CLSID}\shell\open\command")).unwrap();
+        assert_eq!(k.get_string("").unwrap(), "\"C:\\x\\rustyfiles.exe\"");
         let k = CURRENT_USER.open(format!(r"{root}\{WIN_E_CLSID}\shell\opennewwindow\command")).unwrap();
         assert_eq!(k.get_string("").unwrap(), "\"C:\\x\\rustyfiles.exe\"");
         // Windows' own archive handlers stay Explorer's

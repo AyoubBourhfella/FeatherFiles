@@ -200,8 +200,22 @@ pub fn launch() -> Option<std::process::Child> {
     let me = std::env::current_exe().ok()?;
     let dir = std::env::temp_dir().join("rustyfiles-update");
     let _ = std::fs::create_dir_all(&dir);
-    let copy = dir.join("rustyfiles-update.exe");
-    std::fs::copy(&me, &copy).ok()?;
+    if let Ok(rd) = std::fs::read_dir(&dir) {
+        for e in rd.flatten() {
+            if e.file_name().to_str().is_some_and(|n| n.starts_with("rustyfiles-update") && n.ends_with(".exe")) {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+    }
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    let copy = dir.join(format!("rustyfiles-update-{}-{nanos}.exe", std::process::id()));
+    let mut src = std::fs::File::open(&me).ok()?;
+    let mut dst = std::fs::OpenOptions::new().write(true).create_new(true).open(&copy).ok()?;
+    if std::io::copy(&mut src, &mut dst).is_err() {
+        let _ = std::fs::remove_file(&copy);
+        return None;
+    }
+    drop(dst);
     // The copy's working directory is the temporary folder, said here and not inherited: a copy that stood in the installed folder
     // kept the updater from renaming it, and the update gave up after ten tries (`rf_win::ownfolder` has the whole story; the
     // versions 0.7.0-beta.1 to 0.7.3 did exactly that whenever the program had been started from its shortcut).

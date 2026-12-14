@@ -45,6 +45,21 @@ pub(crate) fn settle(cx: &mut App, switcher_preview: bool) {
             crate::activate_main_services(cx);
             let s = cx.global::<crate::settings::Settings>().clone();
             std::thread::spawn(move || s.save());
+            cx.spawn(async move |cx| {
+                cx.background_executor().timer(std::time::Duration::from_secs(5)).await;
+                let idle = cx.update(|cx| {
+                    if crate::workspace::any_main_window(cx) {
+                        return false;
+                    }
+                    crate::image_cache::trim_shared_caches();
+                    crate::thumb_cache::clear_all(cx);
+                    true
+                });
+                if idle {
+                    cx.background_executor().spawn(async { rf_win::memory::trim_working_set() }).await;
+                }
+            })
+            .detach();
         }
         _ => crate::quit_when_idle(cx),
     }

@@ -137,7 +137,7 @@ impl Palette {
     // selection is a quiet neutral fill plus an accent pill (see `selection_pill`), and the
     // accent is the user's own Windows accent color.
     pub fn light() -> Self {
-        let accent = system_accent().map(|a| a.dark1()).unwrap_or(0x005FB8);
+        let accent = system_accent().map(|a| a.dark1()).unwrap_or(0x0284C7);
         Self {
             dark: false,
             window_bg: hexa(0xF3F3F3, 0.30),
@@ -195,7 +195,7 @@ impl Palette {
     }
 
     pub fn dark() -> Self {
-        let accent = system_accent().map(|a| a.light2()).unwrap_or(0x60CDFF);
+        let accent = system_accent().map(|a| a.light2()).unwrap_or(0x38BDF8);
         Self {
             dark: true,
             // a neutral wash over Mica: keeps its depth but tames a strongly colored wallpaper
@@ -383,6 +383,9 @@ fn apply_explorer_light(p: &mut Palette, window_active: bool, material: bool) {
 /// issue 24). There the palette paints the window itself (`settings::solid_backdrop`), and asking for "none" also switches off a
 /// blur-behind that an earlier choice may have left on the window. A see-through window (glass, an overlay) stays what it is.
 pub fn window_material(wanted: WindowBackgroundAppearance) -> WindowBackgroundAppearance {
+    if crate::settings::low_resource_mode() && wanted != WindowBackgroundAppearance::Transparent {
+        return WindowBackgroundAppearance::Opaque;
+    }
     match wanted {
         WindowBackgroundAppearance::Transparent | WindowBackgroundAppearance::Opaque => wanted,
         _ if crate::settings::materials_available() => wanted,
@@ -417,6 +420,9 @@ pub fn cleartype_popup_fill(p: &Palette) -> Option<Hsla> {
 /// [`window_material`] for a MAIN window: on a Windows without materials it may still have Acrylic, the old blur behind it, when that
 /// is the chosen material (`settings::main_window_only`, issue 78). Popups never ask this.
 pub fn main_window_material(wanted: WindowBackgroundAppearance) -> WindowBackgroundAppearance {
+    if crate::settings::low_resource_mode() {
+        return WindowBackgroundAppearance::Opaque;
+    }
     match wanted {
         WindowBackgroundAppearance::Blurred if !crate::settings::materials_available() => WindowBackgroundAppearance::Blurred,
         _ => window_material(wanted),
@@ -426,6 +432,9 @@ pub fn main_window_material(wanted: WindowBackgroundAppearance) -> WindowBackgro
 /// The material of a popup (a menu, a flyout, a drop-down list): real glass when it was opened from a window that shows glass,
 /// else Windows' Acrylic, else none (and then [`popup_fill`] is its surface).
 pub fn popup_material(liquid: bool) -> WindowBackgroundAppearance {
+    if crate::settings::low_resource_mode() {
+        return WindowBackgroundAppearance::Opaque;
+    }
     if !liquid && black_popups() {
         return WindowBackgroundAppearance::Opaque;
     }

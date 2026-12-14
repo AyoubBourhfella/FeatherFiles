@@ -116,11 +116,12 @@ pub fn set_enabled(name: &str, on: bool) -> Outcome {
     use windows::Win32::UI::Shell::{SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW};
     use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
     let args = wide(&netsh_args(name, on));
+    let netsh = wide(&crate::dock::taskmgr::system_dir().join("netsh.exe").to_string_lossy());
     let mut info = SHELLEXECUTEINFOW {
         cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
         fMask: SEE_MASK_NOCLOSEPROCESS,
         lpVerb: w!("runas"),
-        lpFile: w!("netsh.exe"),
+        lpFile: PCWSTR(netsh.as_ptr()),
         lpParameters: PCWSTR(args.as_ptr()),
         nShow: SW_HIDE.0,
         ..Default::default()

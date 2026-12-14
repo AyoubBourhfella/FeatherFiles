@@ -126,11 +126,21 @@ pub fn explorer_place(hwnd: isize) -> Option<crate::explorer_catch::Caught> {
     }
 }
 
+/// Whether `parsing` is Explorer's Home, Quick Access, or This PC shell namespace (what `Win+E` opens).
+pub fn is_explorer_home_or_pc(parsing: &str) -> bool {
+    let p = parsing.trim();
+    p.eq_ignore_ascii_case("::{F874310E-B6B7-47DC-BC84-B9E6B38F5903}")
+        || p.eq_ignore_ascii_case("::{679F85CB-0220-4080-B29B-5540CC05AAB6}")
+        || p.eq_ignore_ascii_case("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}")
+}
+
 /// What an Explorer window shows, as far as can be told now.
 pub enum ExplorerPlace {
     /// Its view is not there yet (or the shell could not be asked): ask again a little later.
     NotReady,
-    /// A place that is no file-system folder (This PC, Control Panel, a library's root): not for rustyfiles.
+    /// Explorer's Home / Quick Access / This PC (opened by Win+E when Windows bypasses the registry).
+    Home,
+    /// A place that is no file-system folder (Control Panel, a library's root): not for rustyfiles.
     Elsewhere,
     /// A file-system folder, and the item selected in it.
     Folder(crate::explorer_catch::Caught),
@@ -151,14 +161,28 @@ pub fn explorer_place_now(hwnd: isize) -> ExplorerPlace {
     };
     let Some((view, pidl)) = read() else { return ExplorerPlace::NotReady };
     let name = unsafe { SHGetNameFromIDList(pidl, SIGDN_FILESYSPATH) };
+    let parsing = if name.is_err() {
+        unsafe { SHGetNameFromIDList(pidl, SIGDN_DESKTOPABSOLUTEPARSING) }.ok()
+    } else {
+        None
+    };
     unsafe { CoTaskMemFree(Some(pidl as *const _)) };
-    let Ok(name) = name else { return ExplorerPlace::Elsewhere };
-    let folder = unsafe { name.to_string() }.ok();
-    unsafe { CoTaskMemFree(Some(name.0 as *const _)) };
-    match folder.filter(|s| !s.is_empty()) {
-        Some(f) => ExplorerPlace::Folder(crate::explorer_catch::Caught { folder: PathBuf::from(f), selected: first_selected(&view) }),
-        None => ExplorerPlace::Elsewhere,
+    if let Ok(name) = name {
+        let folder = unsafe { name.to_string() }.ok();
+        unsafe { CoTaskMemFree(Some(name.0 as *const _)) };
+        return match folder.filter(|s| !s.is_empty()) {
+            Some(f) => ExplorerPlace::Folder(crate::explorer_catch::Caught { folder: PathBuf::from(f), selected: first_selected(&view) }),
+            None => ExplorerPlace::Elsewhere,
+        };
     }
+    if let Some(p) = parsing {
+        let s = unsafe { p.to_string() }.ok();
+        unsafe { CoTaskMemFree(Some(p.0 as *const _)) };
+        if s.as_deref().is_some_and(is_explorer_home_or_pc) {
+            return ExplorerPlace::Home;
+        }
+    }
+    ExplorerPlace::Elsewhere
 }
 
 /// File-system folders currently open in Windows File Explorer windows / tabs (deduplicated).
@@ -228,6 +252,16 @@ mod tests {
         assert_eq!(classify("dopus.lister", "", false, false), TargetKind::DirectoryOpus);
         assert_eq!(classify("EVERYTHING", "", false, false), TargetKind::Everything);
         assert_eq!(classify("Notepad", "", false, false), TargetKind::None);
+    }
+
+    #[test]
+    fn recognizes_explorer_home_quick_access_and_this_pc() {
+        assert!(is_explorer_home_or_pc("::{F874310E-B6B7-47DC-BC84-B9E6B38F5903}"));
+        assert!(is_explorer_home_or_pc("  ::{679f85cb-0220-4080-b29b-5540cc05aab6} "));
+        assert!(is_explorer_home_or_pc("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}"));
+        assert!(!is_explorer_home_or_pc("::{26EE0668-A00A-44D7-9371-BEB064C98683}"));
+        assert!(!is_explorer_home_or_pc("::{645FF040-5081-101B-9F08-00AA002F954E}"));
+        assert!(!is_explorer_home_or_pc(""));
     }
 
     /// Geçici bir klasörde Explorer açar, bir dosyayı seçtirir ve seçimi okur; pencereyi kapatır.

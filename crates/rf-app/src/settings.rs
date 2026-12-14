@@ -1015,6 +1015,12 @@ pub struct Settings {
     pub run_in_background: bool,
     /// Status bar: listing time and the GPU/CPU renderer badge (developer info).
     pub show_perf_info: bool,
+    /// Minimizes RAM and CPU usage: disables animations and transparent backdrops, caps caches, skips pre-warming DirectLook, and trims idle memory.
+    pub low_resource_mode: bool,
+    /// Maximum resource reduction: tighter icon/thumbnail caches, no Dock magnification or hover previews, slower background polls, and frequent memory trimming.
+    pub ultra_resource_mode: bool,
+    /// Automatically activates Ultra resource mode while a fullscreen game or app is running.
+    pub game_mode_auto: bool,
     /// A notification when a long operation finishes while rustyfiles is not in front.
     pub notify_long_ops: bool,
     /// A sound when a copy, move or other long operation ends (off; discussion 929, "like in TeraCopy"): Windows' own sounds.
@@ -1953,6 +1959,9 @@ impl Default for Settings {
             open_packaged_alone: false,
             run_in_background: true,
             show_perf_info: false,
+            low_resource_mode: false,
+            ultra_resource_mode: false,
+            game_mode_auto: true,
             notify_long_ops: true,
             sound_long_ops: false,
             auto_update: true,
@@ -2339,6 +2348,33 @@ static MAIN_ONLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool:
 
 static ANIM: AtomicU8 = AtomicU8::new(0);
 static FOLDER_ANIM: AtomicU8 = AtomicU8::new(0);
+static LOW_RESOURCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static ULTRA_RESOURCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static GAME_MODE_AUTO: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+static GAME_MODE_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn low_resource_mode() -> bool {
+    LOW_RESOURCE.load(Ordering::Relaxed)
+        || ULTRA_RESOURCE.load(Ordering::Relaxed)
+        || GAME_MODE_ACTIVE.load(Ordering::Relaxed)
+}
+
+pub fn ultra_resource_mode() -> bool {
+    ULTRA_RESOURCE.load(Ordering::Relaxed) || GAME_MODE_ACTIVE.load(Ordering::Relaxed)
+}
+
+pub fn game_mode_auto() -> bool {
+    GAME_MODE_AUTO.load(Ordering::Relaxed)
+}
+
+pub fn game_mode_active() -> bool {
+    GAME_MODE_ACTIVE.load(Ordering::Relaxed)
+}
+
+/// Updates the active fullscreen Game Mode flag and returns its previous value.
+pub fn set_game_mode_active(on: bool) -> bool {
+    GAME_MODE_ACTIVE.swap(on, Ordering::Relaxed)
+}
 
 /// [`Settings::dock_hypertask`], read by the Dock's actions (where there is no `App`).
 static DOCK_HYPERTASK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -2861,7 +2897,11 @@ impl Settings {
         });
         rf_core::format::set_decimal_sizes(self.decimal_sizes);
         rf_core::format::set_binary_prefixes(self.binary_prefixes);
-        SOLID.store(self.backdrop == BackdropPref::Solid, Ordering::Relaxed);
+        let low = self.low_resource_mode || self.ultra_resource_mode;
+        SOLID.store(self.backdrop == BackdropPref::Solid || low, Ordering::Relaxed);
+        LOW_RESOURCE.store(self.low_resource_mode, Ordering::Relaxed);
+        ULTRA_RESOURCE.store(self.ultra_resource_mode, Ordering::Relaxed);
+        GAME_MODE_AUTO.store(self.game_mode_auto, Ordering::Relaxed);
         BACKDROP_KIND.store(match self.backdrop { BackdropPref::Mica => 0, BackdropPref::MicaAlt => 1, BackdropPref::Acrylic => 2, BackdropPref::Solid => 3, BackdropPref::Glass => 4 }, Ordering::Relaxed);
         HOME_RECENT_OWN_MENU.store(self.menu.home_recent_own_menu, Ordering::Relaxed);
         WINDOWS_PLACEHOLDER_ICONS.store(self.windows_placeholder_icons.as_u8(), Ordering::Relaxed);
@@ -2874,8 +2914,9 @@ impl Settings {
         MAIN_ONLY.store(main_window_only(self.backdrop), Ordering::Relaxed);
         // (the Dock's performance mode: no motion in the Dock's process, whatever the app's own setting)
         let dock_still = self.dock_performance && crate::background::DOCK_PROCESS.load(Ordering::Relaxed);
-        ANIM.store(if dock_still { AnimPref::Off as u8 } else { self.animations as u8 }, Ordering::Relaxed);
-        FOLDER_ANIM.store(self.folder_animations.to_u8(), Ordering::Relaxed);
+        let still = dock_still || low;
+        ANIM.store(if still { AnimPref::Off as u8 } else { self.animations as u8 }, Ordering::Relaxed);
+        FOLDER_ANIM.store(if low { FolderAnimPref::Off.to_u8() } else { self.folder_animations.to_u8() }, Ordering::Relaxed);
         SCROLLBAR_ALWAYS.store(self.scrollbar_always, Ordering::Relaxed);
         DOCK_HYPERTASK.store(self.dock_hypertask, Ordering::Relaxed);
         // HyperGlass: the engine redraws every glass window once when the look changes, and does nothing for the same look again
@@ -2884,8 +2925,8 @@ impl Settings {
         if crate::background::DOCK_PROCESS.load(Ordering::Relaxed) {
             rf_win::glass::set_tint_opacity_override(self.dock_opacity.map(|v| f32::from(v.min(100)) / 100.0));
         }
-        rf_win::glass::set_freeze_when_behind(self.hg_freeze_behind);
-        gpui_windows::SMOOTH_SCROLL.store(self.smooth_scroll, Ordering::Relaxed);
+        rf_win::glass::set_freeze_when_behind(self.hg_freeze_behind || low);
+        gpui_windows::SMOOTH_SCROLL.store(self.smooth_scroll && !low, Ordering::Relaxed);
         WINDOWS_FILE_EXPLORER_THEME.store(self.windows_file_explorer_theme, Ordering::Relaxed);
         COMPACT_WINDOW.store(self.compact_window, Ordering::Relaxed);
         COMPACT_ITEMS.store(self.compact_items, Ordering::Relaxed);
@@ -4062,5 +4103,28 @@ dock_own_notifications = 3
         let custom = Settings { hide_shortcut_extensions: true, ..Default::default() };
         let text = toml::to_string_pretty(&custom).unwrap();
         assert!(Settings::parse_lenient(&text).unwrap().hide_shortcut_extensions);
+    }
+
+    #[test]
+    fn resource_modes_and_game_mode_round_trip() {
+        let def = Settings::default();
+        assert!(!def.low_resource_mode);
+        assert!(!def.ultra_resource_mode);
+        assert!(def.game_mode_auto);
+        let custom = Settings {
+            low_resource_mode: true,
+            ultra_resource_mode: true,
+            game_mode_auto: false,
+            ..Default::default()
+        };
+        let back = Settings::parse_lenient(&toml::to_string_pretty(&custom).unwrap()).unwrap();
+        assert!(back.low_resource_mode);
+        assert!(back.ultra_resource_mode);
+        assert!(!back.game_mode_auto);
+
+        let prev = super::set_game_mode_active(true);
+        assert!(super::low_resource_mode());
+        assert!(super::ultra_resource_mode());
+        super::set_game_mode_active(prev);
     }
 }

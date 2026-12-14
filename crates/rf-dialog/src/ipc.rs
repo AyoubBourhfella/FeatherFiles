@@ -169,6 +169,12 @@ fn same_file(a: &std::path::Path, b: &std::path::Path) -> bool {
     plain(a).eq_ignore_ascii_case(&plain(b))
 }
 
+fn valid_sidecar_exe(p: &std::path::Path) -> bool {
+    p.is_absolute()
+        && !p.components().any(|c| matches!(c, std::path::Component::ParentDir))
+        && p.file_name().is_some_and(|n| n.eq_ignore_ascii_case("rustyfiles.exe"))
+}
+
 #[cfg(test)]
 mod tests {
     /// The same file through a junction (as Scoop's `current` folder is) is the same file; another file is not.
@@ -189,6 +195,15 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         assert!(super::same_file(std::path::Path::new(r"C:\Windows\notepad.exe"), std::path::Path::new(r"\\?\c:\windows\NOTEPAD.EXE")));
     }
+
+    #[test]
+    fn sidecar_exe_must_be_an_absolute_rustyfiles_exe_without_parent_segments() {
+        assert!(super::valid_sidecar_exe(std::path::Path::new(r"C:\Users\alice\AppData\Local\rustyfiles\current\rustyfiles.exe")));
+        assert!(super::valid_sidecar_exe(std::path::Path::new(r"D:\Tools\RustyFiles.EXE")));
+        assert!(!super::valid_sidecar_exe(std::path::Path::new("rustyfiles.exe")));
+        assert!(!super::valid_sidecar_exe(std::path::Path::new(r"C:\Users\alice\..\evil\rustyfiles.exe")));
+        assert!(!super::valid_sidecar_exe(std::path::Path::new(r"C:\Windows\System32\cmd.exe")));
+    }
 }
 
 /// Asks rustyfiles. `None`: it couldn't be reached or broke off (the caller shows Windows'
@@ -200,7 +215,12 @@ pub fn pick(req: &Request, owner: HWND) -> Option<Response> {
     let dir = own_dir()?;
     let exe = Some(dir.join("rustyfiles.exe"))
         .filter(|p| p.exists())
-        .or_else(|| std::fs::read_to_string(dir.join("rustyfiles-exe.txt")).ok().map(|s| PathBuf::from(s.trim())).filter(|p| p.exists()));
+        .or_else(|| {
+            std::fs::read_to_string(dir.join("rustyfiles-exe.txt"))
+                .ok()
+                .map(|s| PathBuf::from(s.trim()))
+                .filter(|p| valid_sidecar_exe(p) && p.exists())
+        });
     let Some(exe) = exe else {
         crate::log(&format!("pick: no rustyfiles.exe found from {}", dir.display()));
         return None;
