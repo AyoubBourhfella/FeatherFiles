@@ -101,6 +101,11 @@ impl KeyLayer {
 
     /// One key event. True: the key is swallowed.
     pub fn on_event(&mut self, k: &RawKey) -> bool {
+        let mut k = *k;
+        if let Some(p) = &self.probe {
+            k.mods.reconcile_released(k.vk, k.down, |vk| p.down(vk));
+        }
+        let k = &k;
         // the switcher closed by itself, or could not be opened: the chord of that opening is over
         if let Some(r) = self.shared.take_reset()
             && r.seq == self.seq
@@ -145,9 +150,10 @@ impl KeyLayer {
                 let shell_combos = win_key && self.shared.combos_on();
                 let effective_injected = k.injected() || (k.raw_injected() && !super::machine::is_win(k.vk) && self.win.any_down() && self.win_hold_physical);
                 // About to decide on a chord with a Windows key believed down: ask the keyboard once.
-                // If neither Windows key is down, the belief is stale, so let the typing pass.
-                if k.down && !effective_injected && combo_slot(k.vk).is_some() && (shell_combos || !matches!(k.vk, VK_OEM_PERIOD | VK_V | VK_SPACE)) &&
-                    self.win.any_down() && let Some(p) = &self.probe && !p.down(VK_LWIN) && !p.down(VK_RWIN) {
+                // If neither Windows key is down, the belief is stale, so let the typing pass (or arm a fresh Win press).
+                if k.down && !effective_injected
+                    && (super::machine::is_win(k.vk) || (combo_slot(k.vk).is_some() && (shell_combos || !matches!(k.vk, VK_OEM_PERIOD | VK_V | VK_SPACE))))
+                    && self.win.any_down() && let Some(p) = &self.probe && !p.down(VK_LWIN) && !p.down(VK_RWIN) {
                     self.win.forget_held();
                     self.win_hold_physical = false;
                     self.held.lwin = false;
@@ -1455,5 +1461,89 @@ mod tests {
         assert!(!r.feed.push_raw_ex(VK_LWIN, 0x5B, LLKHF_INJECTED, tag, false));
         assert_eq!(r.mask.sent(), 0);
         assert_eq!(r.posted(), vec![]);
+    }
+
+    #[test]
+    fn stale_ctrl_shift_or_win_from_elevated_window_heals_via_probe() {
+        use crate::winkey::machine::Combo;
+        let probe = Arc::new(crate::winkey::fakes::FakeProbe::default());
+        let mut r = rig_probing(true, true, false, Some(probe.clone()));
+        r.shared.set_win_e(true);
+        r.shared.set_search(true);
+
+        // 1. Stuck LCtrl + LShift (e.g. Ctrl+Shift+Esc opened elevated Task Manager; key-ups were blocked by UIPI),
+        //    and probe reports both are actually up -> Win tap, Win+E, Win+S, and Alt+Tab all work.
+        r.feed.push_raw(VK_LCONTROL, 0x1D, 0, true);
+        r.feed.push_raw(VK_LSHIFT, 0x2A, 0, true);
+
+        probe.set(VK_LWIN, false);
+        r.win_down(VK_LWIN);
+        probe.set(VK_LWIN, true);
+        r.win_up(VK_LWIN);
+        probe.set(VK_LWIN, false);
+        assert_eq!(r.posted(), vec![Posted::StartTap]);
+
+        r.win_down(VK_LWIN);
+        probe.set(VK_LWIN, true);
+        assert!(r.feed.push_raw(KEY_E, SCAN_E, 0, true));
+        assert!(r.feed.push_raw(KEY_E, SCAN_E, 0, false));
+        r.win_up(VK_LWIN);
+        probe.set(VK_LWIN, false);
+        assert_eq!(r.posted(), vec![Posted::WinCombo(Combo::Explorer)]);
+
+        r.win_down(VK_LWIN);
+        probe.set(VK_LWIN, true);
+        assert!(r.feed.push_raw(KEY_S, SCAN_S, 0, true));
+        assert!(r.feed.push_raw(KEY_S, SCAN_S, 0, false));
+        r.win_up(VK_LWIN);
+        probe.set(VK_LWIN, false);
+        assert_eq!(r.posted(), vec![Posted::WinCombo(Combo::Search)]);
+
+        r.alt_down();
+        assert!(r.tab_down(), "Alt+Tab is not mistaken for Ctrl+Alt+Tab");
+        assert!(r.tab_up());
+        r.alt_up();
+        let posted = r.posted();
+        assert!(posted.iter().any(|p| matches!(p, Posted::Chord { effect: Effect::Open { .. }, .. })));
+        assert!(posted.iter().any(|p| matches!(p, Posted::Chord { effect: Effect::Choose, .. })));
+
+        // 2. Real held LCtrl (probe says VK_LCONTROL is down) -> Ctrl+Alt+Tab stays Windows' and Win tap is suppressed.
+        r.feed.push_raw(VK_LCONTROL, 0x1D, 0, true);
+        probe.set(VK_LCONTROL, true);
+        r.alt_down();
+        assert!(!r.tab_down());
+        r.tab_up();
+        r.alt_up();
+        r.win_down(VK_LWIN);
+        probe.set(VK_LWIN, true);
+        r.win_up(VK_LWIN);
+        probe.set(VK_LWIN, false);
+        assert_eq!(r.posted(), vec![]);
+        r.feed.push_raw(VK_LCONTROL, 0x1D, 0, false);
+        probe.set(VK_LCONTROL, false);
+
+        // 3. Real held LShift (probe says VK_LSHIFT is down) -> Win+Shift+S triggers Snip when combos_on is true.
+        r.shared.set_combos(true);
+        r.feed.push_raw(VK_LSHIFT, 0x2A, 0, true);
+        probe.set(VK_LSHIFT, true);
+        r.win_down(VK_LWIN);
+        probe.set(VK_LWIN, true);
+        assert!(r.feed.push_raw(KEY_S, SCAN_S, 0, true));
+        assert!(r.feed.push_raw(KEY_S, SCAN_S, 0, false));
+        r.win_up(VK_LWIN);
+        probe.set(VK_LWIN, false);
+        r.feed.push_raw(VK_LSHIFT, 0x2A, 0, false);
+        probe.set(VK_LSHIFT, false);
+        assert_eq!(r.posted(), vec![Posted::WinCombo(Combo::Snip)]);
+
+        // 4. Stuck VK_LWIN (release missed on UAC/elevated window, probe says LWIN/RWIN up) -> next Win tap heals and fires.
+        r.win_down(VK_LWIN);
+        // Missed release: probe says LWIN is actually up.
+        probe.set(VK_LWIN, false);
+        r.win_down(VK_LWIN);
+        probe.set(VK_LWIN, true);
+        r.win_up(VK_LWIN);
+        probe.set(VK_LWIN, false);
+        assert_eq!(r.posted(), vec![Posted::StartTap]);
     }
 }

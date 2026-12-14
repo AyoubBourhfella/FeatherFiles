@@ -16,8 +16,11 @@
 //!
 //! This file is the pure part (names, the task's definition, the requests), tested; `win` is the part that talks to Windows.
 
+pub mod keys_proto;
 pub mod wire;
 
+#[cfg(windows)]
+pub mod keys_hook;
 #[cfg(windows)]
 pub mod win;
 
@@ -27,6 +30,35 @@ pub mod win;
 #[path = "../../rf-win/src/mft.rs"]
 pub mod mft;
 
+#[cfg(windows)]
+pub(crate) mod shellhost {
+    pub mod input_panel {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub enum View {
+            Emoji,
+            Clipboard,
+        }
+    }
+}
+
+#[cfg(windows)]
+pub(crate) mod switcher {
+    #[path = "../../../rf-win/src/switcher/chord.rs"]
+    pub mod chord;
+}
+
+#[cfg(windows)]
+pub(crate) mod winkey {
+    #[path = "../../../rf-win/src/winkey/machine.rs"]
+    pub mod machine;
+    #[path = "../../../rf-win/src/winkey/mask.rs"]
+    pub mod mask;
+    #[path = "../../../rf-win/src/winkey/queue.rs"]
+    pub mod queue;
+    #[path = "../../../rf-win/src/winkey/shared.rs"]
+    pub mod shared;
+}
+
 /// The helper's own version: a different one in the app than in Program Files means the copy there is old, and Windows has to be
 /// asked once more to replace it. Raised only when the helper itself changes (not with every release of the app).
 /// 3: the `shortcut` request (#384).
@@ -34,7 +66,8 @@ pub mod mft;
 /// 5: who may list a folder is read from the folder itself (its descriptor through its file id), not from the volume's $Secure.
 /// 6: the `deleteshared` request (items of the Public Desktop, after the helper's own question).
 /// 7: Program Files resolved via SHGetKnownFolderPath (no env var trust); shared shortcut icon changes confirmed and remote icons blocked.
-pub const HELPER_VERSION: u32 = 7;
+/// 8: the keyhook request (elevated shortcut hook over elevated windows) and no 1-hour task time limit.
+pub const HELPER_VERSION: u32 = 8;
 
 /// The helper's file name, beside `rustyfiles.exe` in the app's folder and in Program Files.
 pub const EXE_NAME: &str = "rustyfiles-elevated.exe";
@@ -61,6 +94,11 @@ pub fn task_name(sid: &str) -> String {
 /// The pipe the helper listens on, one per user.
 pub fn pipe_name(sid: &str) -> String {
     format!(r"\\.\pipe\rustyfiles-elevated-{sid}")
+}
+
+/// The pipe the helper streams elevated keyboard-layer events over, one per user.
+pub fn keys_pipe_name(sid: &str) -> String {
+    format!(r"\\.\pipe\rustyfiles-elevated-keys-{sid}")
 }
 
 /// A user's security identifier as Windows writes it (`S-1-5-21-…`): only these characters may go into the task's definition, its
@@ -119,7 +157,7 @@ pub fn task_xml(sid: &str, exe: &str) -> String {
     <Enabled>true</Enabled>
     <Hidden>false</Hidden>
     <RunOnlyIfIdle>false</RunOnlyIfIdle>
-    <ExecutionTimeLimit>PT1H</ExecutionTimeLimit>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
     <Priority>7</Priority>
   </Settings>
   <Actions Context="Author">
@@ -181,6 +219,8 @@ pub enum Request {
     /// after the helper's own question: any program of the user can reach the helper, so the user's yes is asked for by the helper
     /// itself, never taken from the caller. At most [`DELETE_SHARED_MAX`] paths.
     DeleteShared(Vec<String>),
+    /// Start the elevated keyboard-hook pipe server for this user's desktop session.
+    KeyHook,
 }
 
 /// The most items one `deleteshared` request may name.
@@ -253,6 +293,9 @@ impl Request {
         if line == "version" {
             return Some(Request::Version);
         }
+        if line == "keyhook" {
+            return Some(Request::KeyHook);
+        }
         if let Some(rest) = line.strip_prefix("deleteshared\t") {
             let paths: Option<Vec<String>> = rest.split('\t').map(hex_decode).collect();
             let paths = paths?;
@@ -299,6 +342,7 @@ impl Request {
     pub fn line(&self) -> String {
         match self {
             Request::Version => "version".to_string(),
+            Request::KeyHook => "keyhook".to_string(),
             Request::Mft(l) => format!("mft {l}"),
             Request::DeleteShared(paths) => format!("deleteshared\t{}", paths.iter().map(|p| hex_encode(p)).collect::<Vec<_>>().join("\t")),
             Request::Shortcut(s) => format!(
@@ -495,6 +539,7 @@ mod tests {
         assert!(x.contains("<RunLevel>HighestAvailable</RunLevel>"));
         assert!(x.contains(r"<Command>C:\Program Files\rustyfiles-helper\rustyfiles-elevated.exe</Command>"));
         assert!(x.contains("<Arguments>serve</Arguments>"));
+        assert!(x.contains("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>"));
         assert!(!x.contains("<Triggers>"), "only started by the app");
         // a path can't break out of the XML
         assert!(task_xml(SID, r#"C:\a"<b>&c"#).contains(r"C:\a&quot;&lt;b&gt;&amp;c"));
@@ -509,16 +554,20 @@ mod tests {
         let p = pipe_sddl(SID);
         assert!(p.contains(&format!("(A;;GA;;;{SID})")) && p.contains("(A;;GA;;;SY)"));
         assert!(!p.contains(";;;WD)") && !p.contains(";;;AU)"), "nobody else");
+        assert_eq!(keys_pipe_name(SID), format!(r"\\.\pipe\rustyfiles-elevated-keys-{SID}"));
     }
 
     #[test]
     fn a_request_is_taken_only_when_known_exactly() {
         assert_eq!(Request::parse("version"), Some(Request::Version));
         assert_eq!(Request::parse("version\r\n"), Some(Request::Version));
-        for bad in ["", "Version", "version x", " version", "run cmd.exe", "version\0"] {
+        assert_eq!(Request::parse("keyhook"), Some(Request::KeyHook));
+        assert_eq!(Request::parse("keyhook\r\n"), Some(Request::KeyHook));
+        for bad in ["", "Version", "version x", " version", "keyhook x", "KeyHook", "run cmd.exe", "version\0"] {
             assert_eq!(Request::parse(bad), None, "{bad:?}");
         }
         assert_eq!(Request::parse(&Request::Version.line()), Some(Request::Version));
+        assert_eq!(Request::parse(&Request::KeyHook.line()), Some(Request::KeyHook));
     }
 
     #[test]

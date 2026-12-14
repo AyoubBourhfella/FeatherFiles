@@ -253,6 +253,10 @@ impl Shared {
         self.search_on.store(on, Ordering::Relaxed);
     }
 
+    pub fn set_log_only(&self, on: bool) {
+        self.log_only.store(on, Ordering::Relaxed);
+    }
+
     /// True when the whole layer must pass every key: the heartbeat is stale or was never made (the interface's thread is not
     /// answering, so nothing it would be asked to open could open).
     pub fn stale(&self) -> bool {

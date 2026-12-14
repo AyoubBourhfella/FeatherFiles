@@ -275,6 +275,7 @@ pub fn is_windows_start(described: &str) -> bool {
 struct GpuiActions<'a> {
     cx: &'a mut App,
     shared: Arc<Shared>,
+    elevated: Option<Arc<ElevatedBridge>>,
 }
 
 impl Actions for GpuiActions<'_> {
@@ -304,13 +305,19 @@ impl Actions for GpuiActions<'_> {
 
     fn open_switcher(&mut self, scope: Scope, backwards: bool, seq: u16) -> bool {
         let shared = self.shared.clone();
+        let elevated = self.elevated.clone();
         let req = OpenRequest {
             scope,
             backwards,
             hooked: true,
             // (however the switcher closes, the chord of this opening is over: without this it would go on swallowing Tab, the arrows,
             // Enter and Escape for a switcher that is gone)
-            on_closed: Some(Rc::new(move |_how: Closing, _cx: &mut App| shared.chord_closed(seq))),
+            on_closed: Some(Rc::new(move |_how: Closing, _cx: &mut App| {
+                shared.chord_closed(seq);
+                if let Some(el) = &elevated {
+                    el.send_reset(seq, false);
+                }
+            })),
         };
         switcher::open(req, self.cx)
     }
@@ -433,8 +440,200 @@ pub(crate) fn toggle_show_desktop() {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+struct WantedKeys {
+    win: bool,
+    alt: bool,
+    combos: bool,
+    win_e: bool,
+    digits: bool,
+    search: bool,
+}
+
+impl WantedKeys {
+    fn any(self) -> bool {
+        self.win || self.alt || self.win_e || self.search
+    }
+
+    fn into_proto(self, fullscreen: bool, log_only: bool) -> rf_elevate::keys_proto::KeysState {
+        rf_elevate::keys_proto::KeysState {
+            win: self.win,
+            alt: self.alt,
+            combos: self.combos,
+            win_e: self.win_e,
+            digits: self.digits,
+            search: self.search,
+            fullscreen,
+            log_only,
+        }
+    }
+}
+
+/// Manages the optional connection to the administrator helper's elevated keyboard hook (`rf-elevate`).
+struct ElevatedBridge {
+    active: std::sync::atomic::AtomicBool,
+    stop: std::sync::atomic::AtomicBool,
+    state: parking_lot::Mutex<rf_elevate::keys_proto::KeysState>,
+    ctrl_tx: parking_lot::Mutex<Option<std::sync::mpsc::Sender<rf_elevate::keys_proto::KeysCtrl>>>,
+    client: parking_lot::Mutex<Option<Arc<rf_elevate::win::ElevatedKeysClient>>>,
+    wake_mu: parking_lot::Mutex<bool>,
+    wake_cv: parking_lot::Condvar,
+}
+
+impl ElevatedBridge {
+    fn disabled() -> Arc<Self> {
+        Arc::new(ElevatedBridge {
+            active: std::sync::atomic::AtomicBool::new(false),
+            stop: std::sync::atomic::AtomicBool::new(true),
+            state: parking_lot::Mutex::new(rf_elevate::keys_proto::KeysState::default()),
+            ctrl_tx: parking_lot::Mutex::new(None),
+            client: parking_lot::Mutex::new(None),
+            wake_mu: parking_lot::Mutex::new(false),
+            wake_cv: parking_lot::Condvar::new(),
+        })
+    }
+
+    fn start(deliver: Deliver) -> Arc<Self> {
+        let bridge = Arc::new(ElevatedBridge {
+            active: std::sync::atomic::AtomicBool::new(false),
+            stop: std::sync::atomic::AtomicBool::new(false),
+            state: parking_lot::Mutex::new(rf_elevate::keys_proto::KeysState::default()),
+            ctrl_tx: parking_lot::Mutex::new(None),
+            client: parking_lot::Mutex::new(None),
+            wake_mu: parking_lot::Mutex::new(false),
+            wake_cv: parking_lot::Condvar::new(),
+        });
+        let b = bridge.clone();
+        if let Err(e) = std::thread::Builder::new().name("rf-keys-elevated".into()).spawn(move || Self::run(b, deliver)) {
+            log::warn!("keys: elevated helper bridge thread did not start: {e}");
+        }
+        bridge
+    }
+
+    fn is_active(&self) -> bool {
+        self.active.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn update_state(&self, s: rf_elevate::keys_proto::KeysState) {
+        *self.state.lock() = s;
+        if let Some(tx) = self.ctrl_tx.lock().as_ref() {
+            let _ = tx.send(rf_elevate::keys_proto::KeysCtrl::State(s));
+        }
+    }
+
+    fn send_reset(&self, seq: u16, give_up: bool) {
+        if let Some(tx) = self.ctrl_tx.lock().as_ref() {
+            let _ = tx.send(rf_elevate::keys_proto::KeysCtrl::Reset { seq, give_up });
+        }
+    }
+
+    fn shutdown(&self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Release);
+        {
+            let mut stopped = self.wake_mu.lock();
+            *stopped = true;
+            self.wake_cv.notify_all();
+        }
+        if let Some(tx) = self.ctrl_tx.lock().take() {
+            let _ = tx.send(rf_elevate::keys_proto::KeysCtrl::Stop);
+        }
+        if let Some(client) = self.client.lock().take() {
+            client.close();
+        }
+        self.active.store(false, std::sync::atomic::Ordering::Release);
+    }
+
+    fn sleep_unless_stopped(&self, d: Duration) {
+        let mut stopped = self.wake_mu.lock();
+        if !*stopped && !self.stop.load(std::sync::atomic::Ordering::Acquire) {
+            let _ = self.wake_cv.wait_for(&mut stopped, d);
+        }
+    }
+
+    fn run(bridge: Arc<Self>, deliver: Deliver) {
+        use rf_elevate::keys_proto::{KeysCtrl, KeysState};
+        use rf_elevate::win::CallError;
+        use std::sync::atomic::Ordering;
+
+        let mut logged_outdated = false;
+        while !bridge.stop.load(Ordering::Acquire) {
+            crate::admin_helper::refresh_state();
+            let admin_on = crate::admin_helper::ON.load(Ordering::Relaxed);
+            let wanted = bridge.state.lock().any_wanted();
+            if !admin_on || !wanted {
+                bridge.sleep_unless_stopped(Duration::from_secs(5));
+                continue;
+            }
+            match rf_elevate::win::connect_keys() {
+                Ok(client) => {
+                    logged_outdated = false;
+                    let client = Arc::new(client);
+                    let (tx, rx) = std::sync::mpsc::channel::<KeysCtrl>();
+                    *bridge.ctrl_tx.lock() = Some(tx);
+                    *bridge.client.lock() = Some(client.clone());
+                    let initial = *bridge.state.lock();
+                    // Start the elevated hook with no shortcuts armed while `beat_once` tears down the local hook,
+                    // preventing any double-trigger during handoff.
+                    let priming = KeysState { fullscreen: initial.fullscreen, log_only: initial.log_only, ..KeysState::default() };
+                    if client.send_ctrl(KeysCtrl::State(priming)) {
+                        bridge.active.store(true, Ordering::Release);
+                        log::info!("keys: administrator helper handles keyboard shortcuts (works over elevated windows)");
+                        let writer_client = client.clone();
+                        let writer = std::thread::Builder::new().name("rf-keys-elevated-tx".into()).spawn(move || {
+                            while let Ok(ctrl) = rx.recv() {
+                                let is_stop = matches!(ctrl, KeysCtrl::Stop);
+                                if !writer_client.send_ctrl(ctrl) || is_stop {
+                                    break;
+                                }
+                            }
+                        });
+                        while !bridge.stop.load(Ordering::Acquire) {
+                            let Some(code) = client.read_event() else { break };
+                            if let Some(p) = Posted::decode(code) {
+                                deliver(p);
+                            }
+                        }
+                        bridge.active.store(false, Ordering::Release);
+                        let tx_opt = bridge.ctrl_tx.lock().take();
+                        drop(tx_opt);
+                        *bridge.client.lock() = None;
+                        if let Ok(w) = writer {
+                            let _ = w.join();
+                        }
+                        if !bridge.stop.load(Ordering::Acquire) {
+                            deliver(Posted::Lost);
+                            log::warn!("keys: administrator helper disconnected; falling back to local hook");
+                        }
+                    } else {
+                        *bridge.ctrl_tx.lock() = None;
+                        *bridge.client.lock() = None;
+                    }
+                    bridge.sleep_unless_stopped(Duration::from_secs(5));
+                }
+                Err(CallError::NoAnswer) => {
+                    crate::admin_helper::OUTDATED.store(true, Ordering::Relaxed);
+                    if !logged_outdated {
+                        logged_outdated = true;
+                        log::info!("keys: installed administrator helper does not support elevated shortcuts yet (update helper in Settings)");
+                    }
+                    bridge.sleep_unless_stopped(Duration::from_secs(30));
+                }
+                Err(CallError::NoTask) => {
+                    bridge.sleep_unless_stopped(Duration::from_secs(10));
+                }
+                Err(_) => {
+                    bridge.sleep_unless_stopped(Duration::from_secs(10));
+                }
+            }
+        }
+    }
+}
+
 struct KeysHost {
     service: KeyService<LowLevelHook>,
+    elevated: Arc<ElevatedBridge>,
+    fallback_shared: Arc<Shared>,
+    wanted: WantedKeys,
     log_only: bool,
     /// The last "ready" line written, so that the same state is not written again at every reload of the settings.
     last_ready: String,
@@ -543,29 +742,47 @@ fn apply(cx: &mut App, role: Role) {
         start(cx);
     }
     let combos = role == Role::Dock && combos_wanted(win, super::live::current());
+    let digits = role == Role::Dock && win && dock_enabled;
     let host = cx.global_mut::<KeysHost>();
+    host.wanted = WantedKeys { win, alt, combos, win_e, digits, search: win_search };
+    host.elevated.update_state(host.wanted.into_proto(false, host.log_only));
+
+    let mut line = ready_line(win, alt, combos, host.log_only);
+    if win_e && !combos {
+        // (with Win+E taken for the default file manager, only the other three chords are left to Explorer)
+        line = line.replace("Win+E, Win+D, Win+R and Win+Shift+S are left to Explorer", "Win+D, Win+R and Win+Shift+S are left to Explorer");
+        line = if win || alt { format!("{line}; Win+E opens rustyfiles (the default file manager)") } else { "keys: ready - Win+E opens rustyfiles (the default file manager)".to_string() };
+    }
+    if win_search {
+        line = if win || alt || (win_e && !combos) {
+            format!("{line}; Win+S opens FeatherFiles search")
+        } else {
+            "keys: ready - Win+S opens FeatherFiles search".to_string()
+        };
+    }
+
+    if host.elevated.is_active() {
+        if host.service.shared().is_some() {
+            host.service.stop_because("the administrator helper handles the keyboard layer");
+        }
+        if line != host.last_ready {
+            log::info!("{line}");
+            host.last_ready = line;
+        }
+        if role == Role::Dock {
+            note_hook(win, alt, true);
+        }
+        return;
+    }
+
     host.service.set_combos(combos);
     host.service.set_win_e(win_e);
     // (the dock stands in for Windows' taskbar, whose Win+1 .. Win+9 then do nothing: issue 91, beside Explorer too)
-    host.service.set_digits(role == Role::Dock && win && dock_enabled);
+    host.service.set_digits(digits);
     // Win+S and Win+Q open FeatherFiles search (Dock search/Start or Quick Search when Dock is off)
     host.service.set_search(win_search);
     match host.service.set_wanted(win, alt) {
         Ok(()) => {
-            // the one line that says the layer is ready and what it does now (again when that changes, e.g. Explorer came back)
-            let mut line = ready_line(win, alt, combos, host.log_only);
-            if win_e && !combos {
-                // (with Win+E taken for the default file manager, only the other three chords are left to Explorer)
-                line = line.replace("Win+E, Win+D, Win+R and Win+Shift+S are left to Explorer", "Win+D, Win+R and Win+Shift+S are left to Explorer");
-                line = if win || alt { format!("{line}; Win+E opens rustyfiles (the default file manager)") } else { "keys: ready - Win+E opens rustyfiles (the default file manager)".to_string() };
-            }
-            if win_search {
-                line = if win || alt || (win_e && !combos) {
-                    format!("{line}; Win+S opens FeatherFiles search")
-                } else {
-                    "keys: ready - Win+S opens FeatherFiles search".to_string()
-                };
-            }
             if line != host.last_ready {
                 log::info!("{line}");
                 host.last_ready = line;
@@ -609,6 +826,7 @@ fn stop_because(cx: &mut App, why: &str) {
         return;
     }
     let mut host = cx.remove_global::<KeysHost>();
+    host.elevated.shutdown();
     host.service.stop_because(why);
 }
 
@@ -621,7 +839,13 @@ fn start(cx: &mut App) {
     let deliver: Deliver = Arc::new(move |p| {
         let _ = tx.unbounded_send(p);
     });
+    let elevated = if std::env::var_os("RUSTYFILES_MULTI_INSTANCE").is_none() {
+        ElevatedBridge::start(deliver.clone())
+    } else {
+        ElevatedBridge::disabled()
+    };
     let service = KeyService::system(deliver, log_only);
+    let fallback_shared = Arc::new(Shared::new(Arc::new(rf_win::winkey::Clock::real()), log_only));
     let posts = cx.spawn(async move |cx| {
         while let Some(p) = rx.next().await {
             cx.update(|cx| on_posted(p, cx));
@@ -635,7 +859,16 @@ fn start(cx: &mut App) {
             }
         }
     });
-    cx.set_global(KeysHost { service, log_only, last_ready: String::new(), _beat: beat, _posts: posts });
+    cx.set_global(KeysHost {
+        service,
+        elevated,
+        fallback_shared,
+        wanted: WantedKeys::default(),
+        log_only,
+        last_ready: String::new(),
+        _beat: beat,
+        _posts: posts,
+    });
 }
 
 /// One beat: proves this thread is alive to the hook and lets the service look at the hook. False when the layer is gone.
@@ -644,16 +877,45 @@ fn beat_once(cx: &mut App) -> bool {
         return false;
     }
     let fullscreen = windows_switcher_takes_full_screen(crate::dock::is_fullscreen(cx), super::live::current());
-    if matches!(cx.global_mut::<KeysHost>().service.heartbeat(fullscreen), Beat::GaveUp) {
+    let host = cx.global_mut::<KeysHost>();
+    let proto_state = host.wanted.into_proto(fullscreen, host.log_only);
+    if host.elevated.is_active() {
+        if host.service.shared().is_some() {
+            host.service.stop_because("the administrator helper handles the keyboard layer");
+        }
+        host.elevated.update_state(proto_state);
+        return true;
+    }
+    host.elevated.update_state(proto_state);
+    if host.service.shared().is_none() && host.wanted.any() {
+        host.service.set_combos(host.wanted.combos);
+        host.service.set_win_e(host.wanted.win_e);
+        host.service.set_digits(host.wanted.digits);
+        host.service.set_search(host.wanted.search);
+        if let Err(e) = host.service.set_wanted(host.wanted.win, host.wanted.alt) {
+            log::warn!("keys: the fallback keyboard layer could not start: {e:#}");
+        }
+    }
+    if matches!(host.service.heartbeat(fullscreen), Beat::GaveUp) {
         log::debug!("keys: the layer has given up");
     }
     true
 }
 
 fn on_posted(p: Posted, cx: &mut App) {
-    let Some((log_only, shared)) = cx.try_global::<KeysHost>().and_then(|h| h.service.shared().map(|s| (h.log_only, s))) else { return };
-    let mut actions = GpuiActions { cx, shared: shared.clone() };
+    let Some((log_only, shared, elevated)) = cx.try_global::<KeysHost>().map(|h| {
+        let shared = h.service.shared().unwrap_or_else(|| h.fallback_shared.clone());
+        (h.log_only, shared, h.elevated.clone())
+    }) else {
+        return;
+    };
+    let mut actions = GpuiActions { cx, shared: shared.clone(), elevated: Some(elevated.clone()) };
     handle(p, log_only, &shared, &mut actions);
+    if let Some(r) = shared.take_reset()
+        && elevated.is_active()
+    {
+        elevated.send_reset(r.seq, r.give_up);
+    }
 }
 
 #[cfg(test)]

@@ -144,6 +144,24 @@ impl Mods {
     pub fn ctrl(&self) -> bool {
         self.lctrl || self.rctrl
     }
+
+    /// Clears any Shift/Ctrl flag that is set when the OS reports that modifier is no longer down
+    /// (for instance, when its key-up happened while an elevated window or UAC prompt was in front).
+    /// A modifier's own key-down event is never cleared before `observe`.
+    pub fn reconcile_released(&mut self, vk: u32, down: bool, is_down: impl Fn(u32) -> bool) {
+        if self.lshift && !(down && matches!(vk, VK_LSHIFT | VK_SHIFT)) && !is_down(VK_LSHIFT) {
+            self.lshift = false;
+        }
+        if self.rshift && !(down && vk == VK_RSHIFT) && !is_down(VK_RSHIFT) {
+            self.rshift = false;
+        }
+        if self.lctrl && !(down && matches!(vk, VK_LCONTROL | VK_CONTROL)) && !is_down(VK_LCONTROL) {
+            self.lctrl = false;
+        }
+        if self.rctrl && !(down && vk == VK_RCONTROL) && !is_down(VK_RCONTROL) {
+            self.rctrl = false;
+        }
+    }
 }
 
 /// A hook event as the chord wants it: `vk`, `scan` and `flags` from the `KBDLLHOOKSTRUCT`, `down` from the message
@@ -221,6 +239,10 @@ impl RawTracker {
     pub fn observe_ex(&mut self, vk: u32, scan: u32, flags: u32, extra: usize, down: bool) -> RawKey {
         self.mods.observe(vk, down);
         RawKey { vk, scan, flags, extra, down, mods: self.mods }
+    }
+
+    pub fn reconcile_released(&mut self, vk: u32, down: bool, is_down: impl Fn(u32) -> bool) {
+        self.mods.reconcile_released(vk, down, is_down);
     }
 }
 
@@ -301,6 +323,7 @@ unsafe extern "system" fn hook_proc(code: i32, wp: windows::Win32::Foundation::W
         // (the modifiers are known from the events this hook has seen, including this one: Shift held down while Tab arrives)
         let raw = TRACKER.with(|t| {
             let mut tracker = t.get();
+            tracker.reconcile_released(info.vkCode, down, async_down);
             let raw = tracker.observe_ex(info.vkCode, info.scanCode, info.flags.0, info.dwExtraInfo, down);
             t.set(tracker);
             raw
@@ -795,6 +818,20 @@ mod tests {
         // (constructed and dropped only: `start` installs a system-wide hook and is called by nothing in this track)
         let h = LowLevelHook::new();
         assert!(!h.running());
+    }
+
+    #[test]
+    fn reconcile_released_clears_stuck_modifiers_and_preserves_held_ones() {
+        let mut mods = Mods::seeded(true, true, true, true);
+        // Only VK_RSHIFT is genuinely still down; LSHIFT, LCONTROL, RCONTROL missed their key-up.
+        mods.reconcile_released(0x5B, true, |vk| vk == VK_RSHIFT);
+        assert!(!mods.lshift && mods.rshift && !mods.lctrl && !mods.rctrl);
+        assert!(mods.shift() && !mods.ctrl());
+
+        // Never clears a modifier on its own key-down event even if is_down returns false.
+        let mut mods2 = Mods::seeded(false, false, true, false);
+        mods2.reconcile_released(VK_LCONTROL, true, |_| false);
+        assert!(mods2.ctrl());
     }
 }
 

@@ -36,6 +36,8 @@ use windows::core::{BSTR, HSTRING, PWSTR, w};
 
 use crate::{EXE_NAME, INSTALL_DIR_NAME, Request, exit, wire};
 
+pub use crate::keys_hook::{ElevatedKeysClient, connect_keys};
+
 /// The string SID of the user this process runs as.
 pub fn user_sid() -> Option<String> {
     unsafe {
@@ -211,7 +213,7 @@ fn delete_at_reboot(p: &Path) {
     let _ = unsafe { MoveFileExW(&HSTRING::from(p.as_os_str()), None, MOVEFILE_DELAY_UNTIL_REBOOT) };
 }
 
-fn same_file(a: &Path, b: &Path) -> bool {
+pub(crate) fn same_file(a: &Path, b: &Path) -> bool {
     match (a.canonicalize(), b.canonicalize()) {
         (Ok(x), Ok(y)) => x == y,
         _ => false,
@@ -219,10 +221,10 @@ fn same_file(a: &Path, b: &Path) -> bool {
 }
 
 /// The security descriptor of an SDDL string, freed with the guard.
-struct Sd(PSECURITY_DESCRIPTOR);
+pub(crate) struct Sd(pub(crate) PSECURITY_DESCRIPTOR);
 
 impl Sd {
-    fn new(sddl: &str) -> Option<Sd> {
+    pub(crate) fn new(sddl: &str) -> Option<Sd> {
         let mut sd = PSECURITY_DESCRIPTOR::default();
         unsafe { ConvertStringSecurityDescriptorToSecurityDescriptorW(&HSTRING::from(sddl), SDDL_REVISION_1, &mut sd, None) }.ok()?;
         Some(Sd(sd))
@@ -788,14 +790,20 @@ pub fn serve() -> u32 {
     let last = Arc::new(AtomicU64::new(0));
     // set while a long request (a file table) is being answered: that is not idleness
     let busy = Arc::new(AtomicBool::new(false));
+    let keys_running = Arc::new(AtomicBool::new(false));
+    let keys_active = Arc::new(AtomicBool::new(false));
     let started = Instant::now();
     {
-        let (last, busy) = (last.clone(), busy.clone());
+        let (last, busy, keys_running, keys_active) = (last.clone(), busy.clone(), keys_running.clone(), keys_active.clone());
         std::thread::spawn(move || {
             loop {
                 std::thread::sleep(Duration::from_secs(5));
                 let idle = started.elapsed().as_millis() as u64 - last.load(Ordering::Relaxed);
-                if idle > crate::IDLE_EXIT_MS && !busy.load(Ordering::Relaxed) {
+                if idle > crate::IDLE_EXIT_MS
+                    && !busy.load(Ordering::Relaxed)
+                    && !keys_active.load(Ordering::Relaxed)
+                    && !keys_running.load(Ordering::Relaxed)
+                {
                     std::process::exit(exit::OK as i32);
                 }
             }
@@ -814,6 +822,23 @@ pub fn serve() -> u32 {
         match read_line(pipe).as_deref().and_then(Request::parse) {
             Some(Request::Version) => {
                 write_line(pipe, &crate::version_answer(elevated));
+            }
+            Some(Request::KeyHook) => {
+                if !elevated {
+                    write_line(pipe, "err limited");
+                } else {
+                    if !keys_running.swap(true, Ordering::AcqRel) {
+                        let (sid, kr, ka) = (sid.clone(), keys_running.clone(), keys_active.clone());
+                        if std::thread::Builder::new().name("rf-elevated-keys".into()).spawn(move || crate::keys_hook::serve_keys_pipe(sid, kr, ka)).is_err() {
+                            keys_running.store(false, Ordering::Release);
+                            write_line(pipe, "err failed");
+                            let _ = unsafe { DisconnectNamedPipe(pipe) };
+                            last.store(started.elapsed().as_millis() as u64, Ordering::Relaxed);
+                            continue;
+                        }
+                    }
+                    write_line(pipe, "ok");
+                }
             }
             Some(Request::Mft(letter)) => {
                 busy.store(true, Ordering::Relaxed);
@@ -853,7 +878,7 @@ pub enum CallError {
 }
 
 /// The image path of the process at the other end of a pipe.
-fn server_image(pipe: HANDLE) -> Option<PathBuf> {
+pub(crate) fn server_image(pipe: HANDLE) -> Option<PathBuf> {
     unsafe {
         let mut pid = 0u32;
         GetNamedPipeServerProcessId(pipe, &mut pid).ok()?;
