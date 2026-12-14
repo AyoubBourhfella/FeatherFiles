@@ -84,7 +84,7 @@ pub fn set_adaptive(on: bool) {
     ADAPTIVE.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
-fn adaptive() -> bool {
+pub(super) fn adaptive() -> bool {
     ADAPTIVE.load(std::sync::atomic::Ordering::Relaxed)
 }
 

@@ -152,7 +152,17 @@ fn look_at_waiting() {
                 }
                 true
             }
-            // no file-system folder (This PC, Control Panel): left alone, and seen again at once
+            ExplorerPlace::Home => {
+                let _ = unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) };
+                log::info!("explorer catch: took over Explorer Home/This PC (Win+E)");
+                if let Ok(h) = HANDLER.lock()
+                    && let Some(f) = h.as_ref()
+                {
+                    f(crate::explorer_catch::Caught { folder: PathBuf::new(), selected: None });
+                }
+                true
+            }
+            // no file-system folder (Control Panel, a library's root): left alone, and seen again at once
             ExplorerPlace::Elsewhere => {
                 give_back(key);
                 true
@@ -172,8 +182,11 @@ fn look_at_waiting() {
     }
 }
 
-/// The command line that shows a caught place in rustyfiles: the selected item in its folder, or the folder.
+/// The command line that shows a caught place in rustyfiles: `--win-e` for Explorer Home/This PC, the selected item in its folder, or the folder.
 pub fn args_for(c: &Caught) -> Vec<std::ffi::OsString> {
+    if c.folder.as_os_str().is_empty() {
+        return vec![std::ffi::OsString::from("--win-e")];
+    }
     match &c.selected {
         Some(item) if item.parent() == Some(c.folder.as_path()) => {
             let mut a = std::ffi::OsString::from("/select,");
@@ -195,5 +208,6 @@ mod tests {
         assert_eq!(args_for(&c(r"C:\Downloads", None)), vec![std::ffi::OsString::from(r"C:\Downloads")]);
         // (a selection outside the folder, as a search's would be: the folder)
         assert_eq!(args_for(&c(r"C:\Downloads", Some(r"D:\x\a.zip"))), vec![std::ffi::OsString::from(r"C:\Downloads")]);
+        assert_eq!(args_for(&Caught { folder: PathBuf::new(), selected: None }), vec![std::ffi::OsString::from("--win-e")]);
     }
 }

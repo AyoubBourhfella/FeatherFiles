@@ -119,14 +119,38 @@ fn shared_icon(key: u64) -> Option<Arc<RenderImage>> {
     SHARED_ICONS.lock().ok()?.as_ref()?.get(&key).cloned()
 }
 
+fn shared_icons_limit() -> usize {
+    if crate::settings::ultra_resource_mode() {
+        128
+    } else if crate::settings::low_resource_mode() {
+        512
+    } else {
+        SHARED_ICONS_LIMIT
+    }
+}
+
+fn shared_thumbs_bytes() -> usize {
+    if crate::settings::ultra_resource_mode() {
+        1 << 20
+    } else if crate::settings::low_resource_mode() {
+        4 << 20
+    } else {
+        SHARED_THUMBS_BYTES
+    }
+}
+
 fn share_icon(key: u64, img: &Arc<RenderImage>) {
     if let Ok(mut g) = SHARED_ICONS.lock() {
         let map = g.get_or_insert_with(HashMap::new);
-        if map.len() >= SHARED_ICONS_LIMIT {
+        if map.len() >= shared_icons_limit() {
             map.clear();
         }
         map.insert(key, img.clone());
     }
+}
+
+pub(crate) fn trim_shared_caches() {
+    forget_shared_icons();
 }
 
 fn forget_shared_icons() {
@@ -155,7 +179,8 @@ fn shared_thumb(key: u64) -> Option<(Arc<RenderImage>, usize)> {
 }
 
 fn share_thumb(key: u64, img: &Arc<RenderImage>, bytes: usize) {
-    if bytes > SHARED_THUMBS_BYTES / 8 {
+    let cap = shared_thumbs_bytes();
+    if bytes > cap / 8 {
         return;
     }
     let Ok(mut g) = SHARED_THUMBS.lock() else { return };
@@ -166,7 +191,7 @@ fn share_thumb(key: u64, img: &Arc<RenderImage>, bytes: usize) {
     }
     t.order.push_back(key);
     t.bytes += bytes;
-    while t.bytes > SHARED_THUMBS_BYTES {
+    while t.bytes > cap {
         let Some(k) = t.order.pop_front() else { break };
         if let Some((_, b)) = t.map.remove(&k) {
             t.bytes -= b.min(t.bytes);

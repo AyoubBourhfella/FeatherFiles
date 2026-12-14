@@ -155,11 +155,11 @@ impl Prefs {
             search: s.dock_search,
             start_main_only: s.dock_start_main_only,
             autohide: s.dock_autohide,
-            opaque: s.dock_opaque || s.dock_performance,
+            opaque: s.dock_opaque || s.dock_performance || s.low_resource_mode || s.ultra_resource_mode,
             window_titles: super::thin::titles_wanted(s),
             opacity: s.dock_opacity.map(|v| v.min(100)),
             radius: s.dock_corner_radius,
-            magnify: s.dock_magnify,
+            magnify: if s.ultra_resource_mode { crate::settings::DockMagnify::Off } else { s.dock_magnify },
         }
     }
 
@@ -1491,6 +1491,7 @@ fn on_system_event(ev: SystemEvent, cx: &mut App) {
             }
             apply_visibility(MonId::HOME, cx);
             look_for_fullscreen(cx);
+            sync_game_mode(cx);
         }
         SystemEvent::FullscreenHint => {
             look_for_fullscreen(cx);
@@ -2272,7 +2273,21 @@ fn look_for_fullscreen(cx: &mut App) -> bool {
     for id in changed {
         apply_visibility(id, cx);
     }
+    sync_game_mode(cx);
     true
+}
+
+fn sync_game_mode(cx: &mut App) {
+    if !crate::settings::game_mode_auto() {
+        crate::settings::set_game_mode_active(false);
+        return;
+    }
+    let fs = any_fullscreen(cx);
+    let was = crate::settings::set_game_mode_active(fs);
+    if fs && !was {
+        crate::image_cache::trim_shared_caches();
+        std::thread::spawn(rf_win::memory::trim_working_set);
+    }
 }
 
 // ---------------------------------------------------------------- the settings
@@ -2368,7 +2383,10 @@ fn apply_reloaded(fresh: Option<Settings>, stamp: Option<SystemTime>, cx: &mut A
     // the bell's badge follows its setting
     super::notif_state::sync(cx);
     // (read by every island's next look at its backdrop)
-    super::backdrop::set_adaptive(cx.global::<Settings>().dock_adaptive_tone);
+    super::backdrop::set_adaptive({
+        let s = cx.global::<Settings>();
+        s.dock_adaptive_tone && !s.low_resource_mode && !s.ultra_resource_mode
+    });
     // the published calendar's events follow its address (fetched again only when it changed)
     super::cal_feed::sync(&cx.global::<Settings>().dock_calendar_url);
     // (the previews' size is read when one opens)
@@ -2669,7 +2687,10 @@ pub fn run(messages: Option<UnboundedReceiver<String>>, cx: &mut App) {
     super::thin::set_window_titles(prefs.window_titles);
     super::look::set_opacity(prefs.opacity);
     rf_win::glass::set_tint_opacity_override(prefs.opacity.map(|v| f32::from(v) / 100.0));
-    super::backdrop::set_adaptive(cx.global::<Settings>().dock_adaptive_tone);
+    super::backdrop::set_adaptive({
+        let s = cx.global::<Settings>();
+        s.dock_adaptive_tone && !s.low_resource_mode && !s.ultra_resource_mode
+    });
     // the published calendar's events (`cal_feed.rs`): the cached copy at once, the network in the background
     super::cal_feed::sync(&cx.global::<Settings>().dock_calendar_url);
     // (before the islands are made: their widths depend on it)
@@ -2924,7 +2945,11 @@ pub fn run(messages: Option<UnboundedReceiver<String>>, cx: &mut App) {
                 if changed {
                     crate::shell::cover::refresh_dock_windows(cx);
                 }
-                Some(Duration::from_millis(if all_settled { 1000 } else { 100 }))
+                Some(Duration::from_millis(if all_settled {
+                    if super::look::plain() || crate::settings::low_resource_mode() { 5000 } else { 1000 }
+                } else {
+                    100
+                }))
             });
             let Some(wait) = wait else { break };
             cx.background_executor().timer(wait).await;
@@ -2936,7 +2961,17 @@ pub fn run(messages: Option<UnboundedReceiver<String>>, cx: &mut App) {
     // here an island only looks at it. Nothing is drawn unless an island's foreground has to turn.
     cx.spawn(async move |cx| {
         loop {
-            cx.background_executor().timer(TONE_EVERY).await;
+            let state = cx.update(|cx| {
+                if cx.try_global::<Host>().is_none() {
+                    return None;
+                }
+                Some(super::look::plain() || crate::settings::ultra_resource_mode() || any_fullscreen(cx) || !super::backdrop::adaptive())
+            });
+            let Some(skip) = state else { break };
+            cx.background_executor().timer(if skip { Duration::from_millis(2000) } else { TONE_EVERY }).await;
+            if skip {
+                continue;
+            }
             let alive = cx.update(|cx| {
                 let Some(host) = cx.try_global::<Host>() else { return false };
                 let now = backdrop::now_ms();
@@ -2951,6 +2986,39 @@ pub fn run(messages: Option<UnboundedReceiver<String>>, cx: &mut App) {
             });
             if !alive {
                 break;
+            }
+        }
+    })
+    .detach();
+
+    // Trim idle Dock memory in Low / Ultra / active Game Mode when no Dock popup is open.
+    cx.spawn(async move |cx| {
+        let mut last_trim = Instant::now();
+        loop {
+            cx.background_executor().timer(Duration::from_secs(10)).await;
+            let action = cx.update(|cx| {
+                if cx.try_global::<Host>().is_none() {
+                    return None;
+                }
+                let ultra = crate::settings::ultra_resource_mode();
+                let low = crate::settings::low_resource_mode();
+                let interval = if ultra { 20 } else { 60 };
+                let due = (ultra || low)
+                    && last_trim.elapsed().as_secs() >= interval
+                    && (any_fullscreen(cx)
+                        || (!super::panel::is_open(cx)
+                            && !super::app_menu::is_open(cx)
+                            && !super::island_menu::is_open(cx)
+                            && !super::sys_menu::is_open(cx)));
+                Some((due, ultra))
+            });
+            let Some((due, ultra)) = action else { break };
+            if due {
+                if ultra {
+                    let _ = cx.update(|_| crate::image_cache::trim_shared_caches());
+                }
+                cx.background_executor().spawn(async { rf_win::memory::trim_working_set() }).await;
+                last_trim = Instant::now();
             }
         }
     })

@@ -5779,6 +5779,60 @@ fn advanced(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
     out.extend(vec![
         card(
             p,
+            L::Zap,
+            t!("Kaynak modu"),
+            Some(t!("Düşük: düz yüzeyler (uygulama + Dock), animasyonsuz, 8 MB önbellek, 60 sn boşta bellek temizliği. Ultra: 1–2 MB önbellek, Dock büyüteç/önizleme kapalı, en düşük işlemci ve sık bellek temizliği.")),
+            dropdown(
+                "resource-mode",
+                p,
+                if s.ultra_resource_mode {
+                    2u8
+                } else if s.low_resource_mode {
+                    1
+                } else {
+                    0
+                },
+                vec![
+                    (0u8, t!("Normal").into()),
+                    (1u8, t!("Düşük kaynak").into()),
+                    (2u8, t!("Ultra (en düşük kullanım)").into()),
+                ],
+                |s, mode| {
+                    match mode {
+                        1 => {
+                            s.low_resource_mode = true;
+                            s.ultra_resource_mode = false;
+                        }
+                        2 => {
+                            s.low_resource_mode = true;
+                            s.ultra_resource_mode = true;
+                        }
+                        _ => {
+                            s.low_resource_mode = false;
+                            s.ultra_resource_mode = false;
+                        }
+                    }
+                    if mode > 0 {
+                        crate::image_cache::trim_shared_caches();
+                        std::thread::spawn(rf_win::memory::trim_working_set);
+                    }
+                },
+            ),
+        ),
+        card(
+            p,
+            L::Gamepad2,
+            t!("Otomatik oyun modu (tam ekran)"),
+            Some(t!("Tam ekran bir oyun veya uygulama açıkken otomatik olarak Ultra kaynak modunu açar, Dock işlemlerini duraklatır, önbellekleri boşaltır ve belleği Windows'a geri verir.")),
+            sw("game-mode-auto", p, s.game_mode_auto, |s, v| {
+                s.game_mode_auto = v;
+                if !v {
+                    settings::set_game_mode_active(false);
+                }
+            }),
+        ),
+        card(
+            p,
             L::Activity,
             t!("Durum çubuğunda performans bilgisi"),
             Some(t!("Klasörün listelenme süresi ve çizim yöntemi (GPU / CPU)")),
@@ -6218,11 +6272,10 @@ fn download_update_now(cx: &mut App) {
     .detach();
 }
 
-const REPO_URL: &str = "https://github.com/gelenmedya/rustyfiles";
-const SITE_URL: &str = "https://rustyfiles.com";
-const DISCORD_URL: &str = "https://discord.gg/K2banZ36zJ";
-const ISSUES_URL: &str = "https://github.com/gelenmedya/rustyfiles/issues/new";
-const RELEASES_URL: &str = "https://github.com/gelenmedya/rustyfiles/releases";
+const REPO_URL: &str = "https://github.com/AyoubBourhfella/FeatherFiles";
+const UPSTREAM_URL: &str = "https://github.com/gelenmedya/rustyfiles";
+const ISSUES_URL: &str = "https://github.com/AyoubBourhfella/FeatherFiles/issues/new";
+const RELEASES_URL: &str = "https://github.com/AyoubBourhfella/FeatherFiles/releases";
 
 /// The About page's top: the logo beside the name (the brand wordmark, as on rustyfiles.com and the speed test card), drawn once per
 /// theme at twice its size so it stays sharp up to 200 % scaling.
@@ -6283,24 +6336,29 @@ fn about(p: &Palette, cx: &mut App) -> Vec<AnyElement> {
         card(
             p,
             L::FolderOpen,
-            "rustyfiles",
+            "FeatherFiles",
             Some(&version),
-            button("copy-ver", p, t!("Kopyala"), move |_, cx| cx.write_to_clipboard(ClipboardItem::new_string(format!("rustyfiles {ver}")))),
+            button("copy-ver", p, t!("Kopyala"), move |_, cx| cx.write_to_clipboard(ClipboardItem::new_string(format!("FeatherFiles {ver}")))),
         ),
         update_card(p, &s),
         section(p, "GitHub"),
-        link_row(p, "gh-star", L::Star, t!("GitHub'da yıldız ver"), Some(t!("rustyfiles işinize yarıyorsa başkalarının da bulmasına yardım eder.")), |_, _| open_url(REPO_URL)),
-        link_row(p, "coffee", L::Coffee, t!("Geliştiriciye bir kahve ısmarla"), Some(t!("rustyfiles'ı tek başıma geliştiriyorum; her destek, devam etmeme yardım eder.")), |_, _| open_url(crate::installer::DONATE)),
-        link_row(p, "gh-issue", L::MessageSquare, t!("Hata bildir ya da öneride bulun"), None, |_, _| open_url(ISSUES_URL)),
+        link_row(p, "gh-star", L::Star, t!("GitHub'da yıldız ver"), Some("github.com/AyoubBourhfella/FeatherFiles"), |_, _| open_url(REPO_URL)),
+        link_row(p, "gh-issue", L::MessageSquare, t!("Sorun bildir veya öneri gönder"), None, |_, _| open_url(ISSUES_URL)),
         link_row(p, "gh-notes", L::ScrollText, t!("Sürüm notları"), None, |_, _| open_url(RELEASES_URL)),
-        section(p, t!("Topluluk")),
-        link_row(p, "site", L::Globe, t!("Web sitesi"), Some("rustyfiles.com"), |_, _| open_url(SITE_URL)),
-        link_row(p, "discord", L::Users, t!("Discord sunucusu"), Some(t!("Soru sor, fikir paylaş, yeni sürümlerden haberdar ol.")), |_, _| open_url(DISCORD_URL)),
+        section(p, t!("Özgün proje (MIT)")),
+        link_row(
+            p,
+            "upstream-origin",
+            L::GitFork,
+            "gelenmedya/rustyfiles",
+            Some(t!("Özer Güzel (gelenmedya/rustyfiles) tarafından geliştirildi — FeatherFiles tarafından güvenlik sertleştirme, Disk Temizliği silme, Win+E ve Düşük/Ultra/Oyun modları ile değiştirildi.")),
+            |_, _| open_url(UPSTREAM_URL),
+        ),
         div()
             .px_1()
             .text_xs()
             .text_color(p.text_secondary)
-            .child(t!("Rust + GPUI ile yazılmış, hiç donmayan hafif dosya yöneticisi."))
+            .child(t!("Hızlı, sade dosya yöneticisi ve yüzer dock — gelenmedya/rustyfiles çatallaması."))
             .into_any_element(),
         section(p, t!("Yardım ve destek")),
         // in rustyfiles itself: it is a file manager, and the folder opened in File Explorer even with rustyfiles as the default

@@ -33,7 +33,8 @@ pub mod mft;
 /// 4: shortcut changes are confirmed, the file table holds back what the caller may not list.
 /// 5: who may list a folder is read from the folder itself (its descriptor through its file id), not from the volume's $Secure.
 /// 6: the `deleteshared` request (items of the Public Desktop, after the helper's own question).
-pub const HELPER_VERSION: u32 = 6;
+/// 7: Program Files resolved via SHGetKnownFolderPath (no env var trust); shared shortcut icon changes confirmed and remote icons blocked.
+pub const HELPER_VERSION: u32 = 7;
 
 /// The helper's file name, beside `rustyfiles.exe` in the app's folder and in Program Files.
 pub const EXE_NAME: &str = "rustyfiles-elevated.exe";
@@ -419,6 +420,36 @@ pub fn send_table<W: std::io::Write>(t: &mft::Table, letter: char, shown: &[bool
     w.end()
 }
 
+/// Whether a path or URL points to a network/remote location (UNC, forward-slash UNC, or HTTP/HTTPS/file URI).
+pub fn is_remote_path(s: &str) -> bool {
+    let t = s.trim();
+    t.starts_with(r"\\")
+        || t.starts_with("//")
+        || t.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+        || t.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+        || t.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("file://"))
+}
+
+/// Whether modifying a shared shortcut requires elevated user confirmation.
+pub fn shortcut_needs_confirm(
+    old_target: &str,
+    old_args: &str,
+    old_dir: &str,
+    old_icon: &str,
+    old_icon_index: i32,
+    new_target: &str,
+    new_args: &str,
+    new_dir: &str,
+    new_icon: &str,
+    new_icon_index: i32,
+) -> bool {
+    new_target != old_target
+        || new_args != old_args
+        || new_dir != old_dir
+        || new_icon != old_icon
+        || new_icon_index != old_icon_index
+}
+
 /// What the helper's command line asks for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
@@ -689,5 +720,33 @@ mod tests {
             &roots
         ));
         assert!(!is_allowed_shortcut_path(std::path::Path::new(r"C:\Users\Public\Desktop"), &roots));
+    }
+
+    #[test]
+    fn remote_paths_are_detected_and_local_paths_allowed() {
+        for remote in [
+            r"\\attacker\share\icon.ico",
+            "//attacker/share/icon.ico",
+            r"\\?\UNC\attacker\share\icon.ico",
+            "http://example.com/a.ico",
+            "HTTPS://example.com/a.ico",
+            "file://server/share/a.ico",
+            r"  \\server\share\a.ico  ",
+        ] {
+            assert!(is_remote_path(remote), "{remote:?}");
+        }
+        for local in ["", r"C:\Windows\System32\shell32.dll", r"%SystemRoot%\System32\imageres.dll", r"D:\Icons\app.ico"] {
+            assert!(!is_remote_path(local), "{local:?}");
+        }
+    }
+
+    #[test]
+    fn shortcut_confirm_catches_target_args_dir_and_icon_changes() {
+        assert!(!shortcut_needs_confirm("t", "a", "d", "i", 0, "t", "a", "d", "i", 0));
+        assert!(shortcut_needs_confirm("t", "a", "d", "i", 0, "t2", "a", "d", "i", 0));
+        assert!(shortcut_needs_confirm("t", "a", "d", "i", 0, "t", "a2", "d", "i", 0));
+        assert!(shortcut_needs_confirm("t", "a", "d", "i", 0, "t", "a", "d2", "i", 0));
+        assert!(shortcut_needs_confirm("t", "a", "d", "i", 0, "t", "a", "d", "i2", 0));
+        assert!(shortcut_needs_confirm("t", "a", "d", "i", 0, "t", "a", "d", "i", 1));
     }
 }

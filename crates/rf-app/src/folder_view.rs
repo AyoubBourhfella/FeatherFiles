@@ -2635,6 +2635,9 @@ impl FolderView {
         crate::folder_history::record(self.location());
         self.apply_folder_layout(cx);
         self.images.update(cx, |c, _| c.cancel_pending());
+        if !matches!(self.location(), Location::DiskUsage(_)) && self.disk_usage.take().is_some() {
+            std::thread::spawn(rf_win::memory::trim_working_set);
+        }
         self.git = None;
         self.git_commits = None;
         self.refresh_git(cx);

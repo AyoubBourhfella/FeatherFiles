@@ -49,7 +49,7 @@ cp "$BIN/RustyFiles" "$APP/Contents/MacOS/RustyFiles"
 sed "s/__VERSION__/$VERSION/g" macos/Info.plist > "$APP/Contents/Info.plist"
 
 # The app icon, from the logo the Windows icon is made from (made again only when it changes).
-LOGO=crates/rf-app/assets/rustyfiles.svg
+LOGO=crates/rf-app/assets/featherfiles.svg
 ICNS=target/mac/AppIcon.icns
 if [ ! -f "$ICNS" ] || [ "$LOGO" -nt "$ICNS" ] || [ macos/tools/make_icon.swift -nt "$ICNS" ]; then
     swift macos/tools/make_icon.swift "$LOGO" "$ICNS"

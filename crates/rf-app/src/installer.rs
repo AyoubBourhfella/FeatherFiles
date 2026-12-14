@@ -10,15 +10,15 @@ use std::time::Duration;
 use velopack::sources::GithubSource;
 use velopack::{UpdateCheck, UpdateInfo, UpdateManager, VelopackApp};
 
-pub const REPO: &str = "https://github.com/gelenmedya/rustyfiles";
+pub const REPO: &str = "https://github.com/AyoubBourhfella/FeatherFiles";
 /// AppUserModelID of the installed app (Velopack names shortcuts "velopack.<pack id>").
-pub const APP_ID: &str = "velopack.rustyfiles";
+pub const APP_ID: &str = "velopack.featherfiles";
 
 /// The id this copy's windows have on the taskbar: the portable copy's own, so that its windows neither group under the installed
 /// copy's pinned button nor start the installed copy from it (discussion 1208). Notifications keep [`APP_ID`], which is the one
 /// a shortcut is registered for.
 pub fn window_app_id() -> &'static str {
-    if rf_win::portable::data_dir().is_some() { "velopack.rustyfiles.portable" } else { APP_ID }
+    if rf_win::portable::data_dir().is_some() { "velopack.featherfiles.portable" } else { APP_ID }
 }
 
 /// Whether a process started with this first argument may apply a waiting update as it starts. Velopack does that before any code
@@ -154,7 +154,7 @@ static IMPORTANT: Mutex<Option<String>> = Mutex::new(None);
 /// The mark that makes a release an important one: a line in its release notes on GitHub, an HTML comment, so nobody reading the
 /// notes sees it. WHY (0.8.6 left the dock empty): an update was always
 /// announced the same quiet way, "ready, restart", which a fix for a broken dock should not be.
-pub const IMPORTANT_MARK: &str = "<!-- rustyfiles: important -->";
+pub const IMPORTANT_MARK: &str = "<!-- featherfiles: important -->";
 
 /// Whether the downloaded `version` brings an important fix.
 pub fn is_important(version: &str) -> bool {
@@ -178,7 +178,14 @@ fn any_important(releases: &[(String, String)], current: &str, target: &str) -> 
 /// Reads the latest releases' notes from GitHub and remembers whether the update to `target` is an important one. One request, only
 /// when an update was downloaded; on any failure the update is an ordinary one. Blocking.
 fn learn_importance(target: &str) {
-    let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(8))).http_status_as_error(false).build().into();
+    let mut config = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(8)))
+        .http_status_as_error(false)
+        .tls_config(ureq::tls::TlsConfig::builder().root_certs(ureq::tls::RootCerts::PlatformVerifier).build());
+    if let Some(proxy) = crate::addons::proxy() {
+        config = config.proxy(Some(proxy));
+    }
+    let agent: ureq::Agent = config.build().into();
     let api = REPO.replace("https://github.com/", "https://api.github.com/repos/") + "/releases?per_page=15";
     let releases: Vec<(String, String)> = agent
         .get(api)
@@ -586,7 +593,7 @@ pub fn star_due(s: &crate::settings::Settings) -> bool {
 }
 
 /// Where a coffee is bought (the README's button).
-pub const DONATE: &str = "https://www.buymeacoffee.com/ozerguzel";
+pub const DONATE: &str = "https://github.com/AyoubBourhfella/FeatherFiles";
 
 const DAY_MS: i64 = 24 * 3600 * 1000;
 
@@ -694,7 +701,7 @@ mod tests {
             .tls_config(ureq::tls::TlsConfig::builder().root_certs(ureq::tls::RootCerts::PlatformVerifier).build())
             .build()
             .into();
-        let body = agent.get("https://api.github.com/repos/gelenmedya/rustyfiles/releases?per_page=1").call().unwrap().body_mut().read_to_string().unwrap();
+        let body = agent.get("https://api.github.com/repos/AyoubBourhfella/FeatherFiles/releases?per_page=1").call().unwrap().body_mut().read_to_string().unwrap();
         println!("{} bytes", body.len());
         assert!(body.contains("releases.win.json"));
     }

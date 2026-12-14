@@ -75,7 +75,14 @@ pub fn register(cache: WeakEntity<ImageCache>, stats: Arc<CacheStats>, cx: &mut 
 /// The byte budget a cache works with (the default when there is no setting yet, e.g. in a process
 /// that has no settings global).
 pub fn budget(cx: &App) -> usize {
-    thumbcache::budget_bytes(cx.try_global::<Settings>().and_then(|s| s.thumb_cache_mb))
+    let b = thumbcache::budget_bytes(cx.try_global::<Settings>().and_then(|s| s.thumb_cache_mb));
+    if crate::settings::ultra_resource_mode() {
+        b.min(2 << 20)
+    } else if crate::settings::low_resource_mode() {
+        b.min(8 << 20)
+    } else {
+        b
+    }
 }
 
 /// (bytes charged, pictures tracked, caches alive) over every cache.

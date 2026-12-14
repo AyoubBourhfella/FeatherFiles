@@ -120,7 +120,7 @@ fn host_g(cx: &mut App) -> &mut PreviewHost {
 }
 
 fn enabled(cx: &App) -> bool {
-    cx.try_global::<Settings>().is_none_or(|s| s.dock_hover_previews)
+    !crate::settings::ultra_resource_mode() && cx.try_global::<Settings>().is_none_or(|s| s.dock_hover_previews)
 }
 
 /// The pointer is on the icon of a running app (`Some`), or on nothing a preview belongs to (`None`).

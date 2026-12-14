@@ -84,6 +84,8 @@ pub struct DiskUsageView {
     ahead: Vec<u32>,
     /// The folder that was shown when F5 started a new scan: shown again when the new tree arrives (issue 2172).
     reopen: Option<PathBuf>,
+    focus: FocusHandle,
+    freed: u64,
     _poll: Option<Task<()>>,
 }
 
@@ -108,6 +110,8 @@ impl DiskUsageView {
             started: std::time::Instant::now(),
             ahead: Vec::new(),
             reopen: None,
+            focus: cx.focus_handle(),
+            freed: 0,
             _poll: None,
         };
         this.poll(cx);
@@ -130,6 +134,7 @@ impl DiskUsageView {
         self.hover = None;
         self.cells = None;
         self.ahead.clear();
+        self.freed = 0;
         self.started = std::time::Instant::now();
         self.poll(cx);
         cx.notify();
@@ -273,10 +278,72 @@ impl DiskUsageView {
         }
     }
 
+    fn on_deleted(&mut self, id: u32, bytes: u64, cx: &mut Context<Self>) {
+        let Some(tree) = self.tree.as_mut() else { return };
+        if Arc::make_mut(tree).mark_deleted(id) {
+            self.freed = self.freed.saturating_add(bytes);
+            if self.selected == Some(id) {
+                self.selected = None;
+            }
+            if self.hover == Some(id) {
+                self.hover = None;
+            }
+            self.refresh_kids();
+            cx.notify();
+        }
+    }
+
+    fn delete_item(&mut self, id: u32, permanent: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if id == 0 {
+            return;
+        }
+        let Some(t) = &self.tree else { return };
+        let path = t.path(id);
+        let name = t.name(id).to_string();
+        let size = t.weight(id, self.metric);
+        let me = cx.entity().downgrade();
+        if permanent {
+            let msg = format!("{name} ({})\n{}\n{}", format::size(size), path.display(), t!("Bu işlem geri alınamaz."));
+            crate::prompt::show(
+                t!("Kalıcı olarak silinsin mi?"),
+                Some(msg),
+                None,
+                vec![
+                    crate::prompt::Button::new(t!("Kalıcı olarak sil"), crate::prompt::Kind::Danger, move |_, _, cx| {
+                        crate::status_center::delete(cx, vec![path.clone()], true);
+                        let _ = me.update(cx, |v, cx| v.on_deleted(id, size, cx));
+                        Ok(())
+                    }),
+                    crate::prompt::Button::cancel(),
+                ],
+                window,
+                cx,
+            );
+        } else {
+            let msg = format!("{name} ({})\n{}", format::size(size), path.display());
+            crate::prompt::show(
+                t!("Geri dönüşüm kutusuna taşınsın mı?"),
+                Some(msg),
+                None,
+                vec![
+                    crate::prompt::Button::new(t!("Geri dönüşüm kutusuna taşı"), crate::prompt::Kind::Primary, move |_, _, cx| {
+                        crate::status_center::delete(cx, vec![path.clone()], false);
+                        let _ = me.update(cx, |v, cx| v.on_deleted(id, size, cx));
+                        Ok(())
+                    }),
+                    crate::prompt::Button::cancel(),
+                ],
+                window,
+                cx,
+            );
+        }
+    }
+
     fn context_menu(&mut self, id: u32, window: &mut Window, cx: &mut Context<Self>) {
         let Some(t) = &self.tree else { return };
         let is_dir = t.is_dir(id);
         self.selected = Some(id);
+        self.focus.focus(window, cx);
         cx.notify();
         let me = cx.entity().downgrade();
         let mut items = Vec::new();
@@ -293,9 +360,24 @@ impl DiskUsageView {
                 let _ = me.update(cx, |v, cx| v.open_in_new_tab(id, cx));
             }));
         }
-        items.push(Item::action(t!("Klasörde göster"), MenuIcon::Lucide(L::FolderSearch), move |_, cx| {
-            let _ = me.update(cx, |v, cx| v.show_in_folder(id, cx));
-        }));
+        {
+            let me = me.clone();
+            items.push(Item::action(t!("Klasörde göster"), MenuIcon::Lucide(L::FolderSearch), move |_, cx| {
+                let _ = me.update(cx, |v, cx| v.show_in_folder(id, cx));
+            }));
+        }
+        if id != 0 {
+            items.push(Item::Separator);
+            {
+                let me = me.clone();
+                items.push(Item::action(t!("Geri dönüşüm kutusuna taşı"), MenuIcon::Lucide(L::Trash), move |window, cx| {
+                    let _ = me.update(cx, |v, cx| v.delete_item(id, false, window, cx));
+                }));
+            }
+            items.push(Item::action(t!("Kalıcı olarak sil"), MenuIcon::Lucide(L::Trash), move |window, cx| {
+                let _ = me.update(cx, |v, cx| v.delete_item(id, true, window, cx));
+            }));
+        }
         fluent_menu::show(Menu { quick: Vec::new(), items }, window.mouse_position(), window, cx);
     }
 
@@ -442,11 +524,27 @@ impl Render for DiskUsageView {
             .bg(p.pressed)
             .child(tab_seg("t-usage", t!("Kullanım"), Tab::Usage))
             .child(tab_seg("t-dupes", t!("Kopyalar"), Tab::Duplicates));
-        let summary = format!(
+        let rescan_btn = div()
+            .id("du-rescan")
+            .size(px(28.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(theme::RADIUS_SM)
+            .cursor_pointer()
+            .hover(|s| s.bg(p.hover))
+            .tooltip(|w, cx| gpui_kit::component::tooltip::Tooltip::new(t!("Yeniden tara")).build(w, cx))
+            .on_click(cx.listener(|v, _, _, cx| v.rescan(cx)))
+            .child(Icon::new(L::RefreshCw).size(px(14.)).text_color(p.text_secondary));
+        let sel_delete = (tab == Tab::Usage).then_some(self.selected.filter(|&id| id != 0)).flatten();
+        let mut summary = format!(
             "{} · {}",
             format::size(t.weight(cur, metric)),
             format!("{} {}", count(t.files(cur) as u64), t!("dosya"))
         );
+        if self.freed > 0 {
+            summary.push_str(&format!(" · -{}", format::size(self.freed)));
+        }
         let header = h_flex()
             .px_3()
             .py_2()
@@ -456,8 +554,48 @@ impl Render for DiskUsageView {
             .border_color(p.divider)
             .child(tabs)
             .child(up_btn)
+            .child(rescan_btn)
             .child(div().flex_1().min_w_0().child(path_row))
             .child(div().text_xs().text_color(p.text_secondary).whitespace_nowrap().child(summary))
+            .when_some(sel_delete, |d, sel_id| {
+                d.child(
+                    h_flex()
+                        .gap_1()
+                        .child(
+                            h_flex()
+                                .id("du-delete")
+                                .px_2()
+                                .py_0p5()
+                                .gap_1()
+                                .items_center()
+                                .rounded(theme::RADIUS_SM)
+                                .text_xs()
+                                .cursor_pointer()
+                                .bg(p.hover)
+                                .hover(|s| s.bg(p.pressed))
+                                .on_click(cx.listener(move |v, _, window, cx| v.delete_item(sel_id, false, window, cx)))
+                                .child(Icon::new(L::Trash).size(px(12.)).text_color(p.text_secondary))
+                                .child(t!("Sil")),
+                        )
+                        .child(
+                            h_flex()
+                                .id("du-perm-delete")
+                                .px_2()
+                                .py_0p5()
+                                .gap_1()
+                                .items_center()
+                                .rounded(theme::RADIUS_SM)
+                                .text_xs()
+                                .cursor_pointer()
+                                .bg(p.hover)
+                                .text_color(p.danger)
+                                .hover(|s| s.bg(p.pressed))
+                                .on_click(cx.listener(move |v, _, window, cx| v.delete_item(sel_id, true, window, cx)))
+                                .child(Icon::new(L::Trash).size(px(12.)).text_color(p.danger))
+                                .child(t!("Kalıcı olarak sil")),
+                        ),
+                )
+            })
             .when(tab == Tab::Usage, |d| d.child(
                 h_flex()
                     .gap_0p5()
@@ -467,12 +605,33 @@ impl Render for DiskUsageView {
                     .child(seg("m-logical", t!("Boyut"), Metric::Logical))
                     .child(seg("m-disk", t!("Diskteki boyut"), Metric::OnDisk)),
             ));
+        let on_key = cx.listener(|v, ev: &KeyDownEvent, window, cx| {
+            match ev.keystroke.key.as_str() {
+                "delete" if v.tab == Tab::Usage => {
+                    if let Some(id) = v.selected.filter(|&i| i != 0) {
+                        v.delete_item(id, ev.keystroke.modifiers.shift, window, cx);
+                        cx.stop_propagation();
+                    }
+                }
+                "backspace" => {
+                    v.up(cx);
+                    cx.stop_propagation();
+                }
+                "f5" => {
+                    v.rescan(cx);
+                    cx.stop_propagation();
+                }
+                _ => {}
+            }
+        });
         // the Duplicates tab: the same header (its path is the folder searched), the tab's own view below
         if tab == Tab::Duplicates
             && let Some(d) = self.dupes.clone()
         {
             return v_flex()
                 .size_full()
+                .track_focus(&self.focus)
+                .on_key_down(on_key)
                 .on_mouse_down(MouseButton::Navigate(NavigationDirection::Back), cx.listener(|v, _: &MouseDownEvent, _, cx| v.back(cx)))
                 .on_mouse_down(MouseButton::Navigate(NavigationDirection::Forward), cx.listener(|v, _: &MouseDownEvent, _, cx| v.forward(cx)))
                 .child(header)
@@ -510,7 +669,10 @@ impl Render for DiskUsageView {
                             cx.notify();
                         }
                     }))
-                    .on_click(cx.listener(move |v, ev: &ClickEvent, _, cx| v.activate(id, ev.click_count(), cx)))
+                    .on_click(cx.listener(move |v, ev: &ClickEvent, window, cx| {
+                        v.focus.focus(window, cx);
+                        v.activate(id, ev.click_count(), cx);
+                    }))
                     .on_mouse_down(MouseButton::Right, cx.listener(move |v, _, window, cx| v.context_menu(id, window, cx)))
                     .on_mouse_down(MouseButton::Middle, cx.listener(move |v, _, _, cx| v.open_in_new_tab(id, cx)))
                     .child(Icon::new(icons::icon_for(cat)).size(px(16.)).text_color(theme::kind_color(cat, p.dark)))
@@ -591,7 +753,10 @@ impl Render for DiskUsageView {
                         cx.notify();
                     }
                 }))
-                .on_click(cx.listener(move |v, ev: &ClickEvent, _, cx| v.activate(id, ev.click_count(), cx)))
+                .on_click(cx.listener(move |v, ev: &ClickEvent, window, cx| {
+                    v.focus.focus(window, cx);
+                    v.activate(id, ev.click_count(), cx);
+                }))
                 .on_mouse_down(MouseButton::Right, cx.listener(move |v, _, window, cx| v.context_menu(id, window, cx)))
                 .on_mouse_down(MouseButton::Middle, cx.listener(move |v, _, _, cx| v.open_in_new_tab(id, cx)));
             // a folder's body sits behind its children: only its strip and the empty part take
@@ -679,6 +844,8 @@ impl Render for DiskUsageView {
 
         v_flex()
             .size_full()
+            .track_focus(&self.focus)
+            .on_key_down(on_key)
             .on_mouse_down(MouseButton::Navigate(NavigationDirection::Back), cx.listener(|v, _: &MouseDownEvent, _, cx| v.back(cx)))
             .on_mouse_down(MouseButton::Navigate(NavigationDirection::Forward), cx.listener(|v, _: &MouseDownEvent, _, cx| v.forward(cx)))
             .child(header)

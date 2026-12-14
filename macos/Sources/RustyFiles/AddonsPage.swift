@@ -74,7 +74,7 @@ enum AddonsPage {
             } else {
                 buttons.append((String(localized: "Install"), { install(info) }))
             }
-            buttons.append((String(localized: "Source"), { if let u = URL(string: info.source) { NSWorkspace.shared.open(u) } }))
+            buttons.append((String(localized: "Source"), { if let u = URL(string: info.source), Addons.isHTTPS(u) { NSWorkspace.shared.open(u) } }))
             let state = have.map { String(localized: "Version \($0.version) installed") } ?? String(localized: "Not installed")
             rows.append(.card(
                 title: info.name,

@@ -1,8 +1,6 @@
 //! The themes of the Add-ons store: `themes.json` in rustyfiles' own repository lists themes (a `theme.toml` each, see `themes.rs` and
 //! `docs/themes.md`), and one click brings one into the themes folder. Like the add-ons' list, nothing is downloaded until the user
 //! clicks, and a file whose SHA-256 is not the listed one is not written.
-//!
-//! `RUSTYFILES_THEMES_MANIFEST` names another list (a URL, or a file path) for testing.
 
 use std::path::{Path, PathBuf};
 
@@ -10,7 +8,7 @@ use serde::Deserialize;
 
 use crate::addons::{FileRef, Maker};
 
-pub const MANIFEST_URL: &str = "https://raw.githubusercontent.com/gelenmedya/rustyfiles/main/themes.json";
+pub const MANIFEST_URL: &str = "https://raw.githubusercontent.com/AyoubBourhfella/FeatherFiles/main/themes.json";
 
 /// A `theme.toml` is a few KB of colours: a download that goes past this is not one, and is stopped.
 const MAX_FILE: u64 = 256 * 1024;
@@ -51,8 +49,7 @@ impl ThemeInfo {
 
 /// Reads the list (blocking: call it off the UI thread).
 pub fn fetch_list() -> Result<ThemeList, String> {
-    let from = std::env::var("RUSTYFILES_THEMES_MANIFEST").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| MANIFEST_URL.to_string());
-    serde_json::from_slice(&crate::addons::read_source(&from)?).map_err(|e| e.to_string())
+    serde_json::from_slice(&crate::addons::read_source(MANIFEST_URL)?).map_err(|e| e.to_string())
 }
 
 /// Whether an id may become a folder name (it was read from a list on the internet).

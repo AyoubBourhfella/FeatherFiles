@@ -72,9 +72,18 @@ pub fn is_elevated() -> bool {
     }
 }
 
-/// `C:\Program Files` (the native one: ProgramW6432 is set for every process on a 64-bit Windows, ProgramFiles otherwise).
+/// `C:\Program Files` as Windows reports it (`FOLDERID_ProgramFiles`, ignoring caller environment variables).
 fn program_files() -> PathBuf {
-    std::env::var_os("ProgramW6432").or_else(|| std::env::var_os("ProgramFiles")).map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\Program Files"))
+    use windows::Win32::System::Com::CoTaskMemFree;
+    use windows::Win32::UI::Shell::{FOLDERID_ProgramFiles, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
+    unsafe { SHGetKnownFolderPath(&FOLDERID_ProgramFiles, KF_FLAG_DEFAULT, None) }
+        .ok()
+        .and_then(|p| {
+            let s = unsafe { p.to_string() }.ok();
+            unsafe { CoTaskMemFree(Some(p.0 as *const _)) };
+            s.map(PathBuf::from)
+        })
+        .unwrap_or_else(|| PathBuf::from(r"C:\Program Files"))
 }
 
 /// Where the task's copy of the helper lies.
@@ -529,13 +538,31 @@ fn save_shortcut_com(path: &Path, d: &crate::ShortcutDetails) -> windows::core::
         let mut dir_buf = vec![0u16; 32768];
         let _ = link.GetWorkingDirectory(&mut dir_buf);
         let old_dir = from_wide(&dir_buf);
+        let mut icon_buf = vec![0u16; 32768];
+        let mut old_icon_index = 0i32;
+        let _ = link.GetIconLocation(&mut icon_buf, &mut old_icon_index);
+        let old_icon = from_wide(&icon_buf);
         let new_target = if d.target.is_empty() { old_target.clone() } else { d.target.clone() };
+        if d.icon != old_icon && crate::is_remote_path(&d.icon) {
+            return Err(windows::core::Error::new(windows::Win32::Foundation::E_ACCESSDENIED, "remote shortcut icon paths are not allowed"));
+        }
         // What a shortcut starts is a command line, and a shortcut shared by all users is started by every user (those in the common
-        // Startup folder at every sign-in). The pipe takes requests from any program of this user, so a change of what it starts is
-        // never made silently: this helper asks in its own window, which runs with administrator rights, so that no program of the
-        // user can press its buttons (Windows keeps a lower program's input away from it). Reported privately.
-        if new_target != old_target || d.args != old_args || d.working_dir != old_dir {
-            if !confirm_shortcut_change(path, &old_target, &old_args, &new_target, &d.args, &d.working_dir) {
+        // Startup folder at every sign-in). The pipe takes requests from any program of this user, so a change of what it starts or
+        // its icon is never made silently: this helper asks in its own window, which runs with administrator rights, so that no
+        // program of the user can press its buttons (Windows keeps a lower program's input away from it). Reported privately.
+        if crate::shortcut_needs_confirm(
+            &old_target,
+            &old_args,
+            &old_dir,
+            &old_icon,
+            old_icon_index,
+            &new_target,
+            &d.args,
+            &d.working_dir,
+            &d.icon,
+            d.icon_index,
+        ) {
+            if !confirm_shortcut_change(path, &old_target, &old_args, &new_target, &d.args, &d.working_dir, &old_icon, &d.icon, d.icon_index) {
                 return Err(windows::core::Error::new(windows::Win32::Foundation::E_ACCESSDENIED, "the change was not confirmed"));
             }
         }
@@ -566,9 +593,19 @@ fn save_shortcut_com(path: &Path, d: &crate::ShortcutDetails) -> windows::core::
     Ok(())
 }
 
-/// Asks, in the helper's own window, whether a shortcut shared by all users may start something else from now on. Turkish when
+/// Asks, in the helper's own window, whether a shortcut shared by all users may be changed. Turkish when
 /// Windows' display language is Turkish, else English (the helper carries no translations).
-fn confirm_shortcut_change(path: &Path, old_target: &str, old_args: &str, target: &str, args: &str, dir: &str) -> bool {
+fn confirm_shortcut_change(
+    path: &Path,
+    old_target: &str,
+    old_args: &str,
+    target: &str,
+    args: &str,
+    dir: &str,
+    old_icon: &str,
+    icon: &str,
+    icon_index: i32,
+) -> bool {
     use windows::Win32::Globalization::GetUserDefaultUILanguage;
     use windows::Win32::UI::WindowsAndMessaging::{
         IDYES, MB_DEFBUTTON2, MB_ICONWARNING, MB_SETFOREGROUND, MB_SYSTEMMODAL, MB_TOPMOST, MB_YESNO, MessageBoxW,
@@ -576,11 +613,20 @@ fn confirm_shortcut_change(path: &Path, old_target: &str, old_args: &str, target
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let turkish = unsafe { GetUserDefaultUILanguage() } & 0x3FF == 0x1F;
     let line = |t: &str, a: &str| if a.is_empty() { t.to_string() } else { format!("{t} {a}") };
+    let icon_line = if icon != old_icon {
+        if turkish {
+            format!("\nSimge: {icon} ({icon_index})")
+        } else {
+            format!("\nIcon: {icon} ({icon_index})")
+        }
+    } else {
+        String::new()
+    };
     let (title, text) = if turkish {
         (
             "rustyfiles yönetici yardımcısı",
             format!(
-                "Tüm kullanıcıların kısayolu \"{name}\" değiştirilmek isteniyor.\n\nŞimdi başlattığı:\n{}\n\nBundan sonra başlatacağı:\n{}\nÇalışma klasörü: {dir}\n\nBu değişikliği siz mi yaptınız? Emin değilseniz Hayır'a basın.",
+                "Tüm kullanıcıların kısayolu \"{name}\" değiştirilmek isteniyor.\n\nŞimdi başlattığı:\n{}\n\nBundan sonra başlatacağı:\n{}\nÇalışma klasörü: {dir}{icon_line}\n\nBu değişikliği siz mi yaptınız? Emin değilseniz Hayır'a basın.",
                 line(old_target, old_args),
                 line(target, args)
             ),
@@ -589,7 +635,7 @@ fn confirm_shortcut_change(path: &Path, old_target: &str, old_args: &str, target
         (
             "rustyfiles administrator helper",
             format!(
-                "A program wants to change the shortcut \"{name}\", which all users share.\n\nIt starts now:\n{}\n\nIt would start from now on:\n{}\nStart in: {dir}\n\nDid you make this change? If you are not sure, choose No.",
+                "A program wants to change the shortcut \"{name}\", which all users share.\n\nIt starts now:\n{}\n\nIt would start from now on:\n{}\nStart in: {dir}{icon_line}\n\nDid you make this change? If you are not sure, choose No.",
                 line(old_target, old_args),
                 line(target, args)
             ),

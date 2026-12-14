@@ -30,6 +30,7 @@ use crate::search::for_each_raw;
 use crate::wide::from_wide;
 
 const DIR: u8 = 1;
+const DELETED: u8 = 2;
 /// No parent: the root.
 const NONE: u32 = u32::MAX;
 
@@ -51,6 +52,7 @@ pub struct Progress {
 }
 
 /// The finished tree. Id 0 is the folder that was walked.
+#[derive(Clone)]
 pub struct DiskTree {
     root: PathBuf,
     parent: Vec<u32>,
@@ -356,6 +358,28 @@ impl DiskTree {
         self.flags[i as usize] & DIR != 0
     }
 
+    pub fn is_deleted(&self, i: u32) -> bool {
+        self.flags.get(i as usize).is_some_and(|f| f & DELETED != 0)
+    }
+
+    /// Marks `i` (a file or folder below root) as deleted and subtracts its totals from every ancestor up to root.
+    pub fn mark_deleted(&mut self, i: u32) -> bool {
+        if i == 0 || i as usize >= self.flags.len() || self.is_deleted(i) {
+            return false;
+        }
+        let (d_size, d_alloc, d_files) = (self.size(i), self.allocated(i), self.files(i));
+        self.flags[i as usize] |= DELETED;
+        let mut cur = i;
+        while let Some(p) = self.parent(cur) {
+            self.size[p as usize] = self.size[p as usize].saturating_sub(d_size);
+            let ps = self.slot[p as usize] as usize;
+            self.dir_alloc[ps] = self.dir_alloc[ps].saturating_sub(d_alloc);
+            self.dir_files[ps] = self.dir_files[ps].saturating_sub(d_files);
+            cur = p;
+        }
+        true
+    }
+
     pub fn parent(&self, i: u32) -> Option<u32> {
         Some(self.parent[i as usize]).filter(|&p| p != NONE)
     }
@@ -404,7 +428,7 @@ impl DiskTree {
     /// `i`'s children, biggest first (ties by name, plain byte order: this runs on every redraw
     /// of a big folder).
     pub fn sorted_children(&self, i: u32, m: Metric) -> Vec<u32> {
-        let mut v: Vec<u32> = self.children(i).collect();
+        let mut v: Vec<u32> = self.children(i).filter(|&c| !self.is_deleted(c)).collect();
         v.sort_unstable_by(|&a, &b| self.weight(b, m).cmp(&self.weight(a, m)).then_with(|| self.name(a).cmp(self.name(b))));
         v
     }
@@ -430,7 +454,7 @@ impl DiskTree {
         let mut cur = 0u32;
         for comp in rel.components() {
             let want = comp.as_os_str().to_string_lossy();
-            cur = self.children(cur).find(|&c| self.name(c).eq_ignore_ascii_case(&want))?;
+            cur = self.children(cur).find(|&c| !self.is_deleted(c) && self.name(c).eq_ignore_ascii_case(&want))?;
         }
         Some(cur)
     }
@@ -800,5 +824,29 @@ mod tests {
         }
         // a path with no drive never qualifies, whatever the machine has
         assert_eq!(mft_volume(Path::new(r"\\server\share\x")), None);
+    }
+
+    #[test]
+    fn mark_deleted_updates_ancestors_and_hides_entry() {
+        let mut t = from_table(r"D:\Docs").unwrap();
+        let before_root = t.size(0);
+        let before_files = t.files(0);
+        let a_id = t.find(Path::new(r"D:\Docs\a.txt")).unwrap();
+        let a_size = t.size(a_id);
+        assert!(t.mark_deleted(a_id));
+        assert!(!t.mark_deleted(a_id), "idempotent when already deleted");
+        assert!(!t.mark_deleted(0), "root cannot be marked deleted");
+        assert_eq!(t.size(0), before_root - a_size);
+        assert_eq!(t.files(0), before_files - 1);
+        assert_eq!(t.find(Path::new(r"D:\Docs\a.txt")), None);
+        assert!(!t.sorted_children(0, Metric::Logical).contains(&a_id));
+        // deleting a subfolder subtracts its size and file count from root too
+        let deep_id = t.find(Path::new(r"D:\Docs\Deep")).unwrap();
+        let deep_size = t.size(deep_id);
+        let deep_files = t.files(deep_id);
+        assert!(t.mark_deleted(deep_id));
+        assert_eq!(t.size(0), before_root - a_size - deep_size);
+        assert_eq!(t.files(0), before_files - 1 - deep_files);
+        assert_eq!(t.find(Path::new(r"D:\Docs\Deep")), None);
     }
 }

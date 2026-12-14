@@ -3304,5 +3304,18 @@ pub const EN: &[(&str, &str)] = &[
     ("Dock'taki Başlat düğmesi için özel bir resim seçin (PNG, SVG, ICO, JPG, WebP). Varsayılan 4 kareli logoya dönmek için sıfırlayın.", "Choose a custom image for the Dock's Start button (PNG, SVG, ICO, JPG, WebP). Reset to return to the default 4-square logo."),
     ("Açık camda simgelerin altında gölge", "Shadow under icons on light glass"),
     ("Dock'un camı açık renge döndüğünde beyaz ve açık gri simgeler görünür kalır.", "White and light grey icons stay visible when the Dock's glass turns light."),
+    ("Yeniden tara", "Rescan"),
+    ("Kaynak modu", "Resource mode"),
+    ("Düşük: düz yüzeyler (uygulama + Dock), animasyonsuz, 8 MB önbellek, 60 sn boşta bellek temizliği. Ultra: 1–2 MB önbellek, Dock büyüteç/önizleme kapalı, en düşük işlemci ve sık bellek temizliği.", "Low: solid surfaces (app + Dock), no animations, 8 MB cache, 60s idle memory trim. Ultra: 1–2 MB caches, no Dock magnification or hover previews, lowest CPU, and frequent memory trimming."),
+    ("Düşük kaynak", "Low resource"),
+    ("Ultra (en düşük kullanım)", "Ultra (max optimization)"),
+    ("Otomatik oyun modu (tam ekran)", "Auto Game Mode (fullscreen)"),
+    ("Tam ekran bir oyun veya uygulama açıkken otomatik olarak Ultra kaynak modunu açar, Dock işlemlerini duraklatır, önbellekleri boşaltır ve belleği Windows'a geri verir.", "Automatically switches to Ultra resource mode, pauses Dock work, clears caches, and trims memory whenever a fullscreen game or app is active."),
+    ("FeatherFiles'ı aç", "Open FeatherFiles"),
+    ("Özgün proje (MIT)", "Original project (MIT)"),
+    ("Özer Güzel (gelenmedya/rustyfiles) tarafından geliştirildi — FeatherFiles tarafından güvenlik sertleştirme, Disk Temizliği silme, Win+E ve Düşük/Ultra/Oyun modları ile değiştirildi.", "Created by Özer Güzel (gelenmedya/rustyfiles) — modified in FeatherFiles with security/privacy hardening, Disk Cleanup actions, Win+E fixes, and Low/Ultra/Game resource modes."),
+    ("Sorun bildir veya öneri gönder", "Report an issue or suggest a feature"),
+    ("Hızlı, sade dosya yöneticisi ve yüzer dock — gelenmedya/rustyfiles çatallaması.", "Fast, lightweight file manager and dock — forked from gelenmedya/rustyfiles."),
+    ("FeatherFiles işinize yarıyor mu? GitHub'da bir yıldız, başkalarının da bulmasına yardım eder.", "Finding FeatherFiles useful? A star on GitHub helps others discover it."),
 ];
 

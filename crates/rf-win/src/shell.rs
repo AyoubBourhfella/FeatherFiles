@@ -135,7 +135,7 @@ pub fn open(path: &Path) -> anyhow::Result<()> {
     // A file straight under `\\server` can only be a shared printer (disk shares are folders): connect it as File Explorer's double
     // click does (issue 2488).
     if path.parent().is_some_and(|p| crate::network::server_root(p).is_some()) && path.to_str().is_some_and(|s| s.starts_with(r"\\")) {
-        std::process::Command::new("rundll32.exe")
+        std::process::Command::new(crate::dock::taskmgr::system_dir().join("rundll32.exe"))
             .arg("printui.dll,PrintUIEntry")
             .arg("/in")
             .arg(format!("/n{}", path.display()))
@@ -429,10 +429,9 @@ fn windows_terminal() -> Option<std::path::PathBuf> {
     std::fs::symlink_metadata(&p).is_ok().then_some(p)
 }
 
-/// Windows PowerShell by its full path in the Windows folder (see [`windows_terminal`] for why).
+/// Windows PowerShell by its full path in the Windows system folder (see [`windows_terminal`] for why).
 fn powershell() -> std::path::PathBuf {
-    let root = std::env::var_os("SystemRoot").map(std::path::PathBuf::from).unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"));
-    root.join(r"System32\WindowsPowerShell\v1.0\powershell.exe")
+    crate::dock::taskmgr::system_dir().join(r"WindowsPowerShell\v1.0\powershell.exe")
 }
 
 /// A folder for Windows Terminal's `-d`: Windows Terminal reads `;` as a separator of its own, even inside an argument; `\;` is its

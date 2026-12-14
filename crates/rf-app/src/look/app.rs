@@ -259,9 +259,16 @@ pub fn main() {
                 });
                 // with no preview open for a while, the memory the last one used goes back to Windows (issue 440: ~200 MB idle)
                 cx.spawn(async move |cx| {
-                    cx.background_executor().timer(std::time::Duration::from_secs(20)).await;
-                    if !cx.update(LookManager::is_visible) {
-                        rf_win::memory::trim_working_set();
+                    cx.background_executor().timer(std::time::Duration::from_secs(5)).await;
+                    let idle = cx.update(|cx| {
+                        if LookManager::is_visible(cx) {
+                            return false;
+                        }
+                        crate::image_cache::clear_for_pack_change(cx);
+                        true
+                    });
+                    if idle {
+                        cx.background_executor().spawn(async { rf_win::memory::trim_working_set() }).await;
                     }
                 })
                 .detach();
