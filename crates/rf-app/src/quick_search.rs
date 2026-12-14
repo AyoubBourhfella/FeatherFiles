@@ -1134,9 +1134,33 @@ pub fn toggle(cx: &mut App) {
         if !test {
             rf_win::window::bring_to_front(hwnd);
         }
-        cx.new(|cx| QuickSearch::new(images, max_h, glassy, window, cx))
+        cx.new(|cx| QuickSearch::new(images, max_h, glassy, test, window, cx))
     }) {
-        Ok(w) => host(cx).window = Some(w),
+        Ok(w) => {
+            host(cx).window = Some(w);
+            if !test
+                && let Ok(hwnd) = w.update(cx, |_, window, _| crate::look::window::hwnd_of(window))
+            {
+                cx.spawn(async move |cx| {
+                    rf_win::window::bring_to_front(hwnd);
+                    cx.update(|cx| {
+                        let _ = w.update(cx, |v, window, cx| {
+                            v.input.update(cx, |s, cx| s.focus(window, cx));
+                        });
+                    });
+                    cx.background_executor().timer(Duration::from_millis(60)).await;
+                    if !rf_win::window::is_foreground(hwnd) {
+                        rf_win::window::bring_to_front(hwnd);
+                        cx.update(|cx| {
+                            let _ = w.update(cx, |v, window, cx| {
+                                v.input.update(cx, |s, cx| s.focus(window, cx));
+                            });
+                        });
+                    }
+                })
+                .detach();
+            }
+        }
         Err(e) => log::warn!("quick search window: {e:#}"),
     }
 }
@@ -1170,13 +1194,15 @@ pub struct QuickSearch {
     suppress_click: bool,
     /// The glass behind the window, when HyperGlass is the app's backdrop (`None`: Windows' acrylic).
     glass: Option<crate::glass_watch::PopupGlass>,
+    opened_at: Instant,
+    no_activate: bool,
     _glass_watch: Option<Task<()>>,
     _search: Option<Task<()>>,
     _subs: Vec<Subscription>,
 }
 
 impl QuickSearch {
-    fn new(images: Entity<ImageCache>, max_h: f32, glassy: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(images: Entity<ImageCache>, max_h: f32, glassy: bool, no_activate: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let input = cx.new(|cx| InputState::new(window, cx).placeholder(t!("Uygulama, dosya ya da web'de ara")));
         let mut subs = vec![cx.subscribe_in(&input, window, |this: &mut Self, _, ev: &InputEvent, _, cx| {
             if let InputEvent::Change = ev {
@@ -1197,6 +1223,7 @@ impl QuickSearch {
                 // It may have come back (a window of the system passing through, or none at all for an instant), and then the search
                 // stays; otherwise it closes, and the log says which window took the foreground, so that the next report names it.
                 let me = crate::look::window::hwnd_of(window);
+                let early = !this.no_activate && this.opened_at.elapsed() < Duration::from_millis(700);
                 cx.spawn(async move |this, cx| {
                     // (up to half a second: the foreground back to the search keeps it; another window's closes it; nobody's waits)
                     let mut front = 0;
@@ -1213,6 +1240,20 @@ impl QuickSearch {
                     if stays_open(me, front) {
                         log::info!("quick search: the foreground went away for a moment and came back: the window stays");
                         return;
+                    }
+                    if early {
+                        rf_win::window::bring_to_front(me);
+                        cx.background_executor().timer(Duration::from_millis(80)).await;
+                        front = rf_win::window::foreground();
+                        if stays_open(me, front) {
+                            cx.update(|cx| {
+                                if let Some(w) = host(cx).window.filter(|w| w.window_id() == wid) {
+                                    let _ = w.update(cx, |v, window, cx| v.input.update(cx, |s, cx| s.focus(window, cx)));
+                                }
+                            });
+                            log::info!("quick search: foreground reclaimed during startup");
+                            return;
+                        }
                     }
                     log::info!("quick search: the window lost the foreground to {} and closes", window_owner(front));
                     // (only this window: one closed and opened again in the meantime is a new one, and stays)
@@ -1246,6 +1287,8 @@ impl QuickSearch {
             dragging: false,
             suppress_click: false,
             glass,
+            opened_at: Instant::now(),
+            no_activate,
             _glass_watch: glass_watch,
             _search: None,
             _subs: subs,

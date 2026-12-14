@@ -9,6 +9,12 @@ name: Release
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v1.2.2)"
+        required: true
+        default: "v1.2.2"
 
 permissions:
   contents: write
@@ -101,7 +107,9 @@ jobs:
         id: v
         shell: pwsh
         run: |
-          $v = '${{ github.ref_name }}'.TrimStart('v')
+          $tag = if ('${{ inputs.tag }}' -ne '') { '${{ inputs.tag }}' } else { '${{ github.ref_name }}' }
+          $v = $tag.TrimStart('v')
+          "tag=$tag" | Out-File -Append $env:GITHUB_OUTPUT
           "version=$v" | Out-File -Append $env:GITHUB_OUTPUT
           "pre=$(if ($v.Contains('-')) { 'true' } else { 'false' })" | Out-File -Append $env:GITHUB_OUTPUT
       # The program files are signed BEFORE packing: Velopack puts them into Setup.exe, the portable zip and the update packages, so
@@ -235,7 +243,7 @@ jobs:
           }
       - name: Publish
         if: steps.v.outputs.pre != 'true'
-        run: vpk upload github --repoUrl https://github.com/${{ github.repository }} --token ${{ github.token }} --publish --releaseName "FeatherFiles ${{ steps.v.outputs.version }}" --tag ${{ github.ref_name }}
+        run: vpk upload github --repoUrl https://github.com/${{ github.repository }} --token ${{ github.token }} --publish --releaseName "FeatherFiles ${{ steps.v.outputs.version }}" --tag ${{ steps.v.outputs.tag }}
       - name: Publish (beta)
         if: steps.v.outputs.pre == 'true'
         shell: pwsh
@@ -244,11 +252,11 @@ jobs:
         # Uploaded as a DRAFT, then made public and marked pre-release in ONE call: there is no moment at which a beta is a public
         # ordinary release that an installed copy could take.
         run: |
-          vpk upload github --repoUrl https://github.com/${{ github.repository }} --token ${{ github.token }} --pre --releaseName "FeatherFiles ${{ steps.v.outputs.version }}" --tag ${{ github.ref_name }}
+          vpk upload github --repoUrl https://github.com/${{ github.repository }} --token ${{ github.token }} --pre --releaseName "FeatherFiles ${{ steps.v.outputs.version }}" --tag ${{ steps.v.outputs.tag }}
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          gh release edit ${{ github.ref_name }} --repo ${{ github.repository }} --draft=false --prerelease
+          gh release edit ${{ steps.v.outputs.tag }} --repo ${{ github.repository }} --draft=false --prerelease
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Publish (ARM64)
         # Added to the release the x64 upload made, once it is public (a beta is a pre-release by then, so it never shows as an
         # ordinary release here either)
-        run: vpk upload github -c win-arm64 -o Releases-arm64 --merge --repoUrl https://github.com/${{ github.repository }} --token ${{ github.token }} ${{ steps.v.outputs.pre == 'true' && '--pre' || '--publish' }} --releaseName "FeatherFiles ${{ steps.v.outputs.version }}" --tag ${{ github.ref_name }}
+        run: vpk upload github -c win-arm64 -o Releases-arm64 --merge --repoUrl https://github.com/${{ github.repository }} --token ${{ github.token }} ${{ steps.v.outputs.pre == 'true' && '--pre' || '--publish' }} --releaseName "FeatherFiles ${{ steps.v.outputs.version }}" --tag ${{ steps.v.outputs.tag }}

@@ -165,16 +165,11 @@ pub fn open_system_menu(cx: &mut App) -> bool {
     true
 }
 
-/// Win+S or Win+Q (Settings: `dock_win_search`): what a click on the left island's search does, our Start panel with its search, or
-/// HyperSearch when the dock's search is set to open it (issue 41). False: Start could not open (see `toggle_start`).
-pub fn open_search(cx: &mut App) -> bool {
-    let s = cx.try_global::<crate::settings::Settings>();
-    if s.is_none_or(|s| s.dock_own_start) && !s.is_some_and(|s| s.dock_search_hypersearch) {
-        panel::toggle_start_reported(cx)
-    } else {
-        actions::open_quick_search();
-        true
-    }
+/// Win+S or Win+Q (Settings: `dock_win_search`): always opens FeatherFiles Quick Search (HyperSearch),
+/// while tapping `Win` alone toggles the Start panel.
+pub fn open_search(_cx: &mut App) -> bool {
+    actions::open_quick_search();
+    true
 }
 
 /// Win+1 .. Win+9: the home dock's `n`-th app (0-based), as a click on its icon (issue 91).

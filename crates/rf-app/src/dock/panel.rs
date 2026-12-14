@@ -634,6 +634,9 @@ fn open_panel(id: PanelId, cx: &mut App) {
         geo::show_at(hwnd, rect);
         // (the quiet kind: no tap of the Alt key into the window that is in front; the click that opened the panel was ours)
         rf_win::window::bring_to_front_quietly(hwnd);
+        if !rf_win::window::is_foreground(hwnd) {
+            rf_win::window::bring_to_front(hwnd);
+        }
         if is_grown && let Some(island) = cx.update(|cx| grow_host::island_to_raise(cx)) {
             // the island's window goes back above the panel's, so the logo is drawn over the grown glass and takes its clicks
             rf_win::dock::island::raise(island);

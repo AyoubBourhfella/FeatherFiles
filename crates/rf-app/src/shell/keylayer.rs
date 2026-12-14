@@ -346,7 +346,11 @@ impl Actions for GpuiActions<'_> {
     }
 
     fn open_quick_search(&mut self) {
-        crate::dock::actions::run_rustyfiles(vec![crate::quick_search::LAUNCH_ARG.to_string()]);
+        if ROLE.get().copied() == Some(Role::Main) {
+            crate::quick_search::toggle(self.cx);
+        } else {
+            crate::dock::actions::open_quick_search();
+        }
     }
 
     fn open_system_menu(&mut self) -> bool {
@@ -383,9 +387,6 @@ impl Actions for GpuiActions<'_> {
     }
 
     fn open_search(&mut self) -> bool {
-        if ROLE.get().copied() == Some(Role::Dock) && crate::dock::open_search(self.cx) {
-            return true;
-        }
         self.open_quick_search();
         true
     }
@@ -557,6 +558,13 @@ fn apply(cx: &mut App, role: Role) {
                 // (with Win+E taken for the default file manager, only the other three chords are left to Explorer)
                 line = line.replace("Win+E, Win+D, Win+R and Win+Shift+S are left to Explorer", "Win+D, Win+R and Win+Shift+S are left to Explorer");
                 line = if win || alt { format!("{line}; Win+E opens rustyfiles (the default file manager)") } else { "keys: ready - Win+E opens rustyfiles (the default file manager)".to_string() };
+            }
+            if win_search {
+                line = if win || alt || (win_e && !combos) {
+                    format!("{line}; Win+S opens FeatherFiles search")
+                } else {
+                    "keys: ready - Win+S opens FeatherFiles search".to_string()
+                };
             }
             if line != host.last_ready {
                 log::info!("{line}");

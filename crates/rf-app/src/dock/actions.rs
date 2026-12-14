@@ -26,6 +26,7 @@ pub(crate) fn run_rustyfiles(args: Vec<String>) {
                 return;
             }
         };
+        rf_win::look::win::allow_any_foreground();
         if let Err(e) = std::process::Command::new(exe).args(&args).spawn() {
             log::warn!("dock: cannot start rustyfiles {args:?}: {e}");
         }
