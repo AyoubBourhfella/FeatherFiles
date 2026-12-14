@@ -161,6 +161,13 @@ pub fn translate(vk: u32, scan: u32, flags: u32, down: bool, mods: Mods) -> KeyI
     KeyInput { key, down, shift: mods.shift(), alt: flags & LLKHF_ALTDOWN != 0, injected: flags & LLKHF_INJECTED != 0 }
 }
 
+/// Translates a [`RawKey`] into a [`KeyInput`], preserving FeatherFiles' injected-event classification (`RawKey::injected()`).
+pub fn translate_raw(k: &RawKey) -> KeyInput {
+    let mut input = translate(k.vk, k.scan, k.flags, k.down, k.mods);
+    input.injected = k.injected();
+    input
+}
+
 // ---------------------------------------------------------------- the event as it came
 
 /// One hook event: the fields of the system's `KBDLLHOOKSTRUCT` that are used, `down` from the message, and the Shift and Ctrl
@@ -170,14 +177,28 @@ pub struct RawKey {
     pub vk: u32,
     pub scan: u32,
     pub flags: u32,
+    pub extra: usize,
     pub down: bool,
     pub mods: Mods,
 }
 
 impl RawKey {
-    /// The event was sent by a program (`LLKHF_INJECTED`), not typed.
-    pub const fn injected(&self) -> bool {
+    /// Raw `LLKHF_INJECTED` flag from `KBDLLHOOKSTRUCT.flags`.
+    pub const fn raw_injected(&self) -> bool {
         self.flags & LLKHF_INJECTED != 0
+    }
+
+    /// The event was sent by FeatherFiles itself (`MASK_TAG` in `dwExtraInfo`).
+    pub const fn self_injected(&self) -> bool {
+        self.raw_injected() && self.extra == crate::winkey::mask::MASK_TAG
+    }
+
+    /// The event was sent by a program rather than real hardware/virtual-hardware user input:
+    /// either tagged by FeatherFiles itself or synthetic without a hardware scan code (`scan == 0`).
+    /// Remote desktop, VM, streaming (e.g. Sunshine/Moonlight), and keyboard-driver/remapper
+    /// events arrive with `LLKHF_INJECTED` and a real hardware scan code (`scan != 0`).
+    pub const fn injected(&self) -> bool {
+        self.raw_injected() && (self.extra == crate::winkey::mask::MASK_TAG || self.scan == 0)
     }
 }
 
@@ -194,8 +215,12 @@ impl RawTracker {
     }
 
     pub fn observe(&mut self, vk: u32, scan: u32, flags: u32, down: bool) -> RawKey {
+        self.observe_ex(vk, scan, flags, 0, down)
+    }
+
+    pub fn observe_ex(&mut self, vk: u32, scan: u32, flags: u32, extra: usize, down: bool) -> RawKey {
         self.mods.observe(vk, down);
-        RawKey { vk, scan, flags, down, mods: self.mods }
+        RawKey { vk, scan, flags, extra, down, mods: self.mods }
     }
 }
 
@@ -276,7 +301,7 @@ unsafe extern "system" fn hook_proc(code: i32, wp: windows::Win32::Foundation::W
         // (the modifiers are known from the events this hook has seen, including this one: Shift held down while Tab arrives)
         let raw = TRACKER.with(|t| {
             let mut tracker = t.get();
-            let raw = tracker.observe(info.vkCode, info.scanCode, info.flags.0, down);
+            let raw = tracker.observe_ex(info.vkCode, info.scanCode, info.flags.0, info.dwExtraInfo, down);
             t.set(tracker);
             raw
         });
@@ -544,7 +569,12 @@ impl FakeFeed {
     /// Delivers one event as the system would give it (Shift and Ctrl are kept by the feed, as the real hook does). The answer is
     /// whether the key would be swallowed. False when not started.
     pub fn push_raw(&mut self, vk: u32, scan: u32, flags: u32, down: bool) -> bool {
-        let raw = self.tracker.observe(vk, scan, flags, down);
+        self.push_raw_ex(vk, scan, flags, 0, down)
+    }
+
+    /// [`push_raw`](Self::push_raw) with `dwExtraInfo` (e.g. `MASK_TAG` for FeatherFiles' own `SendInput`).
+    pub fn push_raw_ex(&mut self, vk: u32, scan: u32, flags: u32, extra: usize, down: bool) -> bool {
+        let raw = self.tracker.observe_ex(vk, scan, flags, extra, down);
         self.on_raw.as_mut().is_some_and(|f| f(&raw))
     }
 }
@@ -690,7 +720,7 @@ mod tests {
         assert!(feed.running());
         feed.push_raw(VK_LSHIFT, 0x2A, 0, true);
         feed.push_raw(0x5B, 0x5B, 0, true); // a key the chord has no name for
-        feed.push_raw(VK_TAB, 0x0F, LLKHF_INJECTED, true);
+        feed.push_raw(VK_TAB, 0, LLKHF_INJECTED, true);
         let seen = seen.lock().unwrap().clone();
         assert_eq!(seen.len(), 3);
         assert!(seen[0].mods.shift() && seen[1].mods.shift(), "Shift is kept from the events");
@@ -699,6 +729,26 @@ mod tests {
         feed.stop();
         assert!(!feed.running());
         assert!(!feed.push_raw(VK_TAB, 0x0F, 0, true));
+    }
+
+    #[test]
+    fn raw_key_distinguishes_self_and_scanless_injected_from_hardware_like_injected() {
+        let mut tracker = RawTracker::default();
+        let physical = tracker.observe_ex(VK_TAB, 0x0F, LLKHF_ALTDOWN, 0, true);
+        assert!(!physical.raw_injected() && !physical.self_injected() && !physical.injected());
+        assert!(!translate_raw(&physical).injected);
+
+        let remote_or_driver = tracker.observe_ex(VK_TAB, 0x0F, LLKHF_ALTDOWN | LLKHF_INJECTED, 0, true);
+        assert!(remote_or_driver.raw_injected() && !remote_or_driver.self_injected() && !remote_or_driver.injected());
+        assert!(!translate_raw(&remote_or_driver).injected);
+
+        let scanless = tracker.observe_ex(VK_TAB, 0, LLKHF_ALTDOWN | LLKHF_INJECTED, 0, true);
+        assert!(scanless.raw_injected() && !scanless.self_injected() && scanless.injected());
+        assert!(translate_raw(&scanless).injected);
+
+        let ours = tracker.observe_ex(VK_TAB, 0x0F, LLKHF_ALTDOWN | LLKHF_INJECTED, crate::winkey::mask::MASK_TAG, true);
+        assert!(ours.raw_injected() && ours.self_injected() && ours.injected());
+        assert!(translate_raw(&ours).injected);
     }
 
     #[test]

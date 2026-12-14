@@ -78,7 +78,7 @@ pub fn send(steps: &[KeyStep]) -> bool {
             if s.up {
                 flags |= KEYEVENTF_KEYUP.0;
             }
-            INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: VIRTUAL_KEY(s.vk), wScan: 0, dwFlags: KEYBD_EVENT_FLAGS(flags), time: 0, dwExtraInfo: 0 } } }
+            INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: VIRTUAL_KEY(s.vk), wScan: 0, dwFlags: KEYBD_EVENT_FLAGS(flags), time: 0, dwExtraInfo: crate::winkey::mask::MASK_TAG } } }
         })
         .collect();
     unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) as usize == inputs.len() }

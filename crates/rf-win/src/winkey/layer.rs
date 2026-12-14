@@ -32,7 +32,11 @@ use super::queue::Posted;
 use super::service::KeyProbe;
 use super::shared::{Shared, Tracked};
 use crate::switcher::chord::{Chord, Effect, Key};
-use crate::switcher::hook::{LLKHF_ALTDOWN, RawKey, VK_LMENU, VK_MENU, VK_RMENU, translate};
+use crate::switcher::hook::{LLKHF_ALTDOWN, RawKey, VK_LMENU, VK_MENU, VK_RMENU, translate_raw};
+
+const COMBO_NONE: u8 = 0;
+const COMBO_PHYSICAL: u8 = 1;
+const COMBO_INJECTED: u8 = 2;
 
 /// Which tracked keys reached the system, one flag each.
 #[derive(Clone, Copy, Debug, Default)]
@@ -59,8 +63,11 @@ pub struct KeyLayer {
     /// The switcher could not be opened: Alt+Tab passes until Alt is released.
     given_up: bool,
     held: Held,
-    /// The keys whose press was swallowed and whose release is still to come, indexed by `combo_slot`.
-    combo_down: [bool; 19],
+    /// The keys whose press was swallowed and whose release is still to come, indexed by `combo_slot`,
+    /// recording whether the taken press was physical (`COMBO_PHYSICAL`) or hardware-like injected (`COMBO_INJECTED`).
+    combo_down: [u8; 19],
+    /// Whether the current Windows-key hold began from a physical (non-`LLKHF_INJECTED`) press.
+    win_hold_physical: bool,
     /// The mask key was sent for the current Windows-key hold because a chord of ours took a key.
     combo_masked: bool,
     /// The keyboard's own state, asked once at the press of E or D (see `on_event`); `None` in the layer's unit tests that do not need it.
@@ -78,7 +85,8 @@ impl KeyLayer {
             seq: 0,
             given_up: false,
             held: Held { lwin: win_left, rwin: win_right, ..Held::default() },
-            combo_down: [false; 19],
+            combo_down: [COMBO_NONE; 19],
+            win_hold_physical: false,
             combo_masked: false,
             probe: None,
         }
@@ -109,19 +117,22 @@ impl KeyLayer {
 
         // ---- the keys of Win+E / Win+D that were taken: their repeats and their release follow their press, whatever state the layer is in
         if let Some(slot) = combo_slot(k.vk)
-            && self.combo_down[slot]
+            && self.combo_down[slot] != COMBO_NONE
         {
             // (an event a program sent is not the user's key: it is never ours to take, and it is not tracked here. A synthetic key-up
             // of E, sent by a remote-input tool or an IME while the real key is still held, must not end the tracking: the real key's
             // repeats and release would then reach the focused program after the press was swallowed)
-            if !k.injected() {
-                if !k.down {
-                    self.combo_down[slot] = false;
-                    // the machine has to see the release too, or the next press of the same key (Windows key still held) is taken for
-                    // an auto-repeat of this one and passes to the focused program
-                    self.win.feed(k.vk, false, false, false);
+            if !k.self_injected() {
+                let matches_source = if self.combo_down[slot] == COMBO_PHYSICAL { !k.raw_injected() } else { !k.injected() };
+                if matches_source {
+                    if !k.down {
+                        self.combo_down[slot] = COMBO_NONE;
+                        // the machine has to see the release too, or the next press of the same key (Windows key still held) is taken for
+                        // an auto-repeat of this one and passes to the focused program
+                        self.win.feed(k.vk, false, false, false);
+                    }
+                    return !log_only;
                 }
-                return !log_only;
             }
         }
 
@@ -130,53 +141,65 @@ impl KeyLayer {
         // (with only Win+E wanted the Windows key is watched for that chord alone: its tap stays Windows')
         let win_key = self.shared.win_on();
         if (win_key || self.shared.win_e_on() || self.shared.search_on()) && !stale {
-            let shell_combos = win_key && self.shared.combos_on();
-            // About to decide on a chord with a Windows key believed down: ask the keyboard once.
-            // If neither Windows key is down, the belief is stale, so let the typing pass.
-            if k.down && !k.injected() && combo_slot(k.vk).is_some() && (shell_combos || !matches!(k.vk, VK_OEM_PERIOD | VK_V | VK_SPACE)) &&
-                self.win.any_down() && let Some(p) = &self.probe && !p.down(VK_LWIN) && !p.down(VK_RWIN) {
-                self.win.forget_held();
-                self.held.lwin = false;
-                self.held.rwin = false;
-                self.shared.set_believed(self.held.tracked());
-            }
-            let alt = k.flags & LLKHF_ALTDOWN != 0;
-            let modifier_held = k.mods.shift() || k.mods.ctrl() || alt;
-            // (Win+Shift+S needs to know that Shift is the ONLY modifier held)
-            let shift_only = k.mods.shift() && !k.mods.ctrl() && !alt;
-            match self.win.feed_ex(k.vk, k.down, k.injected(), modifier_held, shift_only, shell_combos) {
-                WinOutcome::Tap if win_key => {
-                    // the mask goes in BEFORE the release is let through; in log-only mode nothing is sent
-                    self.send_mask(log_only);
-                    self.shared.post(Posted::StartTap);
+            if !k.self_injected() {
+                let shell_combos = win_key && self.shared.combos_on();
+                let effective_injected = k.injected() || (k.raw_injected() && !super::machine::is_win(k.vk) && self.win.any_down() && self.win_hold_physical);
+                // About to decide on a chord with a Windows key believed down: ask the keyboard once.
+                // If neither Windows key is down, the belief is stale, so let the typing pass.
+                if k.down && !effective_injected && combo_slot(k.vk).is_some() && (shell_combos || !matches!(k.vk, VK_OEM_PERIOD | VK_V | VK_SPACE)) &&
+                    self.win.any_down() && let Some(p) = &self.probe && !p.down(VK_LWIN) && !p.down(VK_RWIN) {
+                    self.win.forget_held();
+                    self.win_hold_physical = false;
+                    self.held.lwin = false;
+                    self.held.rwin = false;
+                    self.shared.set_believed(self.held.tracked());
                 }
-                WinOutcome::Combo(c)
-                    if (shell_combos && c != super::machine::Combo::Search)
-                        || (c == super::machine::Combo::Explorer && self.shared.win_e_on())
-                        || (matches!(c, super::machine::Combo::App(_)) && win_key && self.shared.digits_on())
-                        || (c == super::machine::Combo::Search && self.shared.search_on()) =>
-                {
-                    // one mask for the hold: the system will see the Windows key go down and up with nothing between
-                    if !self.combo_masked {
-                        self.combo_masked = true;
+                let was_down = self.win.any_down();
+                let alt = k.flags & LLKHF_ALTDOWN != 0;
+                let modifier_held = k.mods.shift() || k.mods.ctrl() || alt;
+                // (Win+Shift+S needs to know that Shift is the ONLY modifier held)
+                let shift_only = k.mods.shift() && !k.mods.ctrl() && !alt;
+                match self.win.feed_ex(k.vk, k.down, effective_injected, modifier_held, shift_only, shell_combos) {
+                    WinOutcome::Tap if win_key => {
+                        // the mask goes in BEFORE the release is let through; in log-only mode nothing is sent
                         self.send_mask(log_only);
+                        self.shared.post(Posted::StartTap);
                     }
-                    if let Some(slot) = combo_slot(k.vk) {
-                        self.combo_down[slot] = true;
+                    WinOutcome::Combo(c)
+                        if (shell_combos && c != super::machine::Combo::Search)
+                            || (c == super::machine::Combo::Explorer && self.shared.win_e_on())
+                            || (matches!(c, super::machine::Combo::App(_)) && win_key && self.shared.digits_on())
+                            || (c == super::machine::Combo::Search && self.shared.search_on()) =>
+                    {
+                        // one mask for the hold: the system will see the Windows key go down and up with nothing between
+                        if !self.combo_masked {
+                            self.combo_masked = true;
+                            self.send_mask(log_only);
+                        }
+                        if let Some(slot) = combo_slot(k.vk) {
+                            self.combo_down[slot] = if k.raw_injected() { COMBO_INJECTED } else { COMBO_PHYSICAL };
+                        }
+                        self.shared.post(Posted::WinCombo(c));
+                        taken = true;
                     }
-                    self.shared.post(Posted::WinCombo(c));
-                    taken = true;
+                    _ => {}
                 }
-                _ => {}
-            }
-            if !self.win.any_down() {
-                self.combo_masked = false;
+                if !was_down && self.win.any_down() && super::machine::is_win(k.vk) && k.down && !effective_injected {
+                    self.win_hold_physical = !k.raw_injected();
+                }
+                if !self.win.any_down() {
+                    self.combo_masked = false;
+                    self.win_hold_physical = false;
+                }
             }
         } else {
             // (not looking, but the held Windows keys are still tracked: see the method)
-            self.win.observe_unseen(k.vk, k.down, k.injected());
-            if !self.win.any_down() {
-                self.combo_masked = false;
+            if !k.self_injected() {
+                self.win.observe_unseen(k.vk, k.down, k.injected());
+                if !self.win.any_down() {
+                    self.combo_masked = false;
+                    self.win_hold_physical = false;
+                }
             }
         }
         if taken {
@@ -193,7 +216,7 @@ impl KeyLayer {
     }
 
     fn chord_step(&mut self, k: &RawKey, stand_down: bool, log_only: bool) -> bool {
-        let input = translate(k.vk, k.scan, k.flags, k.down, k.mods);
+        let input = translate_raw(k);
         if !k.down {
             // A release always goes through the chord, whatever the layer's state: it is swallowed exactly when its press was.
             let r = self.chord.feed(input);
@@ -437,8 +460,12 @@ mod tests {
     #[test]
     fn injected_windows_key_events_are_ignored_the_docks_own_start_button_goes_to_windows() {
         let mut r = rig();
-        assert!(!r.feed.push_raw(VK_LWIN, 0x5B, LLKHF_INJECTED, true));
-        assert!(!r.feed.push_raw(VK_LWIN, 0x5B, LLKHF_INJECTED, false));
+        // Our Dock's Start button (MASK_TAG, even with a hardware scan code) is always ignored
+        assert!(!r.feed.push_raw_ex(VK_LWIN, 0x5B, LLKHF_INJECTED, crate::winkey::mask::MASK_TAG, true));
+        assert!(!r.feed.push_raw_ex(VK_LWIN, 0x5B, LLKHF_INJECTED, crate::winkey::mask::MASK_TAG, false));
+        // Scanless injected Windows-key events (scan == 0) are also ignored
+        assert!(!r.feed.push_raw(VK_LWIN, 0, LLKHF_INJECTED, true));
+        assert!(!r.feed.push_raw(VK_LWIN, 0, LLKHF_INJECTED, false));
         assert_eq!(r.mask.sent(), 0);
         assert_eq!(r.posted(), vec![]);
     }
@@ -735,7 +762,8 @@ mod tests {
     #[test]
     fn injected_alt_tab_is_ignored() {
         let mut r = rig();
-        assert!(!r.feed.push_raw(VK_TAB, SCAN_TAB, ALT_DOWN | LLKHF_INJECTED, true));
+        assert!(!r.feed.push_raw_ex(VK_TAB, SCAN_TAB, ALT_DOWN | LLKHF_INJECTED, crate::winkey::mask::MASK_TAG, true));
+        assert!(!r.feed.push_raw(VK_TAB, 0, ALT_DOWN | LLKHF_INJECTED, true));
         assert_eq!(r.posted(), vec![]);
         assert_eq!(r.mask.sent(), 0);
     }
@@ -1367,5 +1395,65 @@ mod tests {
         assert!(!stale.feed.push_raw(VK_R, SCAN_R, 0, true), "probe says Win is up: R passes as typing");
         assert!(!stale.feed.push_raw(VK_R, SCAN_R, 0, false));
         assert_eq!(stale.posted(), vec![]);
+    }
+
+    #[test]
+    fn hardware_like_injected_win_tap_win_e_win_s_and_alt_tab_are_handled_and_mask_tag_is_ignored() {
+        use crate::winkey::machine::{Combo, VK_Q};
+        const SCAN_Q: u32 = 0x10;
+        let tag = crate::winkey::mask::MASK_TAG;
+
+        // 1. Win tap with LLKHF_INJECTED + real scan code -> StartTap, masked once
+        let mut r = rig();
+        assert!(!r.feed.push_raw(VK_LWIN, 0x5B, LLKHF_INJECTED, true));
+        // Self-injected 0xE8 / VK_LWIN / VK_LMENU (even with non-zero scan) are ignored and do not spoil the hold
+        assert!(!r.feed.push_raw_ex(0xE8, 0x01, LLKHF_INJECTED, tag, true));
+        assert!(!r.feed.push_raw_ex(0xE8, 0x01, LLKHF_INJECTED, tag, false));
+        assert!(!r.feed.push_raw_ex(VK_LMENU, SCAN_ALT, LLKHF_INJECTED, tag, true));
+        assert!(!r.feed.push_raw_ex(VK_LMENU, SCAN_ALT, LLKHF_INJECTED, tag, false));
+        assert!(!r.feed.push_raw(VK_LWIN, 0x5B, LLKHF_INJECTED, false));
+        assert_eq!(r.mask.sent(), 1);
+        assert_eq!(r.posted(), vec![Posted::StartTap]);
+
+        // 2. Win+E with LLKHF_INJECTED + real scan codes -> swallows E down/repeat/up, masks once, posts Explorer, Win up does not tap
+        let mut r = rig_with(false, false, false);
+        r.shared.set_win_e(true);
+        assert!(!r.feed.push_raw(VK_LWIN, 0x5B, LLKHF_INJECTED, true));
+        assert!(r.feed.push_raw(KEY_E, SCAN_E, LLKHF_INJECTED, true));
+        assert!(r.feed.push_raw(KEY_E, SCAN_E, LLKHF_INJECTED, true), "auto-repeat swallowed");
+        assert!(r.feed.push_raw(KEY_E, SCAN_E, LLKHF_INJECTED, false), "release swallowed");
+        assert!(!r.feed.push_raw(VK_LWIN, 0x5B, LLKHF_INJECTED, false));
+        assert_eq!(r.mask.sent(), 1);
+        assert_eq!(r.posted(), vec![Posted::WinCombo(Combo::Explorer)]);
+
+        // 3. Win+S and Win+Q with LLKHF_INJECTED + real scan codes -> swallows S/Q down/up, masks once each, posts Search, Win up does not tap
+        let mut r = rig_with(false, false, false);
+        r.shared.set_search(true);
+        for (vk, scan) in [(KEY_S, SCAN_S), (VK_Q, SCAN_Q)] {
+            assert!(!r.feed.push_raw(VK_LWIN, 0x5B, LLKHF_INJECTED, true));
+            assert!(r.feed.push_raw(vk, scan, LLKHF_INJECTED, true));
+            assert!(r.feed.push_raw(vk, scan, LLKHF_INJECTED, false));
+            assert!(!r.feed.push_raw(VK_LWIN, 0x5B, LLKHF_INJECTED, false));
+        }
+        assert_eq!(r.mask.sent(), 2);
+        assert_eq!(r.posted(), vec![Posted::WinCombo(Combo::Search), Posted::WinCombo(Combo::Search)]);
+
+        // 4. Alt+Tab with LLKHF_INJECTED + real scan codes -> opens switcher, swallows Tab, masks Alt
+        let mut r = rig();
+        assert!(!r.feed.push_raw(VK_LMENU, SCAN_ALT, ALT_DOWN | LLKHF_INJECTED, true));
+        assert!(r.feed.push_raw(VK_TAB, SCAN_TAB, ALT_DOWN | LLKHF_INJECTED, true));
+        assert!(r.feed.push_raw(VK_TAB, SCAN_TAB, ALT_DOWN | LLKHF_INJECTED, false));
+        assert!(!r.feed.push_raw(VK_LMENU, SCAN_ALT, LLKHF_INJECTED, false));
+        assert_eq!(r.mask.sent(), 1);
+        let posted = r.posted();
+        assert!(posted.iter().any(|p| matches!(p, Posted::Chord { effect: Effect::Open { .. }, .. })));
+        assert!(posted.iter().any(|p| matches!(p, Posted::Chord { effect: Effect::Choose, .. })));
+
+        // 5. Self-injected VK_LWIN with MASK_TAG is ignored even with non-zero scan code
+        let mut r = rig();
+        assert!(!r.feed.push_raw_ex(VK_LWIN, 0x5B, LLKHF_INJECTED, tag, true));
+        assert!(!r.feed.push_raw_ex(VK_LWIN, 0x5B, LLKHF_INJECTED, tag, false));
+        assert_eq!(r.mask.sent(), 0);
+        assert_eq!(r.posted(), vec![]);
     }
 }

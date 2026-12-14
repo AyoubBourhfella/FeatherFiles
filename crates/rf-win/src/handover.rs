@@ -643,6 +643,19 @@ pub fn send_followup(message: &str) -> bool {
     }
 }
 
+/// Tries once to hand `message` directly to an already-running primary instance over its handover pipe
+/// without spawning a child process (e.g. Dock `Win+E` / `Win+S` fast path). Returns `true` if the running
+/// instance accepted and handled it, or `false` if no instance answered so the caller can spawn one.
+pub fn try_send(message: &str) -> bool {
+    try_send_in(&instance_name(), message, &LIMITS)
+}
+
+/// [`try_send`] for a named group with the given limits (tests use their own).
+pub fn try_send_in(app: &str, message: &str, lim: &Limits) -> bool {
+    let (_, pipe_name) = names_for(app);
+    matches!(request(&pipe_name, message, lim), Sent::Handed | Sent::Old)
+}
+
 /// [`acquire`] for a named group with the given limits (the tests use their own).
 pub fn acquire_in(app: &str, message: &str, lim: &Limits) -> Role {
     let (mutex_name, pipe_name) = names_for(app);
@@ -1169,5 +1182,26 @@ mod tests {
     fn trace_is_silent_without_the_variable() {
         // (no variable is set in the test run: this only has to not fail and not create anything)
         trace("test step");
+    }
+
+    #[test]
+    fn try_send_in_returns_false_without_server_and_delivers_when_serving() {
+        let name = app("try-send");
+        assert!(!try_send_in(&name, "--win-e", &quick()), "no pipe exists yet");
+        let (tx, rx) = mpsc::channel();
+        let tx = Mutex::new(tx);
+        serve_with(&name, fresh_gate(), move |m, ack| {
+            tx.lock().unwrap().send(m).unwrap();
+            ack.done();
+        });
+        // `serve_with` creates its first pipe instance on a background thread.
+        let t = Instant::now();
+        while !try_send_in(&name, "--win-e", &quick()) {
+            assert!(t.elapsed() < ms(3_000), "pipe never came up");
+            std::thread::sleep(ms(10));
+        }
+        assert_eq!(rx.recv_timeout(ms(1_000)).unwrap(), "--win-e");
+        assert!(try_send_in(&name, "--quick-search", &quick()), "direct send succeeds immediately once serving");
+        assert_eq!(rx.recv_timeout(ms(1_000)).unwrap(), "--quick-search");
     }
 }

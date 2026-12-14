@@ -17,8 +17,22 @@ pub fn place_args(place: Place) -> Vec<String> {
     vec![place.open_argument()]
 }
 
+fn direct_handover_arg(args: &[String]) -> Option<&str> {
+    match args {
+        [arg] if arg == crate::workspace::WIN_E_ARG || arg == crate::quick_search::LAUNCH_ARG => Some(arg.as_str()),
+        _ => None,
+    }
+}
+
 pub(crate) fn run_rustyfiles(args: Vec<String>) {
     std::thread::spawn(move || {
+        rf_win::look::win::allow_any_foreground();
+        if std::env::var_os("RUSTYFILES_MULTI_INSTANCE").is_none()
+            && let Some(msg) = direct_handover_arg(&args)
+            && rf_win::handover::try_send(msg)
+        {
+            return;
+        }
         let exe = match std::env::current_exe() {
             Ok(e) => e,
             Err(e) => {
@@ -26,7 +40,6 @@ pub(crate) fn run_rustyfiles(args: Vec<String>) {
                 return;
             }
         };
-        rf_win::look::win::allow_any_foreground();
         if let Err(e) = std::process::Command::new(exe).args(&args).spawn() {
             log::warn!("dock: cannot start rustyfiles {args:?}: {e}");
         }
@@ -214,5 +227,14 @@ mod tests {
         let downloads = place_args(Place::Downloads);
         assert_eq!(downloads.len(), 1);
         assert!(!downloads[0].is_empty());
+    }
+
+    #[test]
+    fn direct_handover_arg_matches_win_e_and_quick_search_only() {
+        assert_eq!(direct_handover_arg(&["--win-e".to_string()]), Some("--win-e"));
+        assert_eq!(direct_handover_arg(&["--quick-search".to_string()]), Some("--quick-search"));
+        assert_eq!(direct_handover_arg(&[]), None);
+        assert_eq!(direct_handover_arg(&["C:\\Users".to_string()]), None);
+        assert_eq!(direct_handover_arg(&["--win-e".to_string(), "--extra".to_string()]), None);
     }
 }
