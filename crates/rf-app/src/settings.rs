@@ -2247,7 +2247,7 @@ impl Default for Settings {
             dock_fullscreen_ignored_apps: String::new(),
             dock_search: DockSearch::Field,
             dock_search_hypersearch: false,
-            dock_win_search: false,
+            dock_win_search: true,
             dock_tray_compact: false,
             dock_tray_two_rows: false,
             dock_scroll_volume: true,

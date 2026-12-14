@@ -258,7 +258,7 @@ impl<F: KeyFeed> KeyService<F> {
     /// removes everything when both are off. An error is a hook that could not be installed; the service keeps trying at its beats
     /// (within the limits above) as long as a setting is on.
     pub fn set_wanted(&mut self, win_key: bool, own_switcher: bool) -> anyhow::Result<()> {
-        if !win_key && !own_switcher && !self.win_e {
+        if !win_key && !own_switcher && !self.win_e && !self.search {
             self.stop_because("both settings are off");
             return Ok(());
         }

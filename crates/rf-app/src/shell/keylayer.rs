@@ -383,7 +383,11 @@ impl Actions for GpuiActions<'_> {
     }
 
     fn open_search(&mut self) -> bool {
-        crate::dock::open_search(self.cx)
+        if ROLE.get().copied() == Some(Role::Dock) && crate::dock::open_search(self.cx) {
+            return true;
+        }
+        self.open_quick_search();
+        true
     }
 
     fn apply(&mut self, effect: Effect) {
@@ -459,6 +463,11 @@ pub fn win_e_wanted(role: Role, default_fm: bool, dock_enabled: bool) -> bool {
     default_fm && (role == Role::Dock || !dock_enabled)
 }
 
+/// Whether this process intercepts Win+S and Win+Q to open FeatherFiles search.
+pub fn win_search_wanted(role: Role, win_search: bool, dock_enabled: bool) -> bool {
+    win_search && (role == Role::Dock || !dock_enabled)
+}
+
 /// The file manager's process: whether the dock it leaves Win+E to answers on its pipe (read by [`watch`] every few seconds, off the
 /// UI thread). True until the first look, so a dock still starting is not raced for the key. Why (Discord, 2026-12-01): with the
 /// Dock switched on in Settings but its process gone (its windows closed), the file manager left Win+E to it and no one took the
@@ -489,14 +498,21 @@ pub fn watch(cx: &mut App, role: Role) {
         let mut last = None;
         loop {
             cx.background_executor().timer(Duration::from_secs(4)).await;
-            let now = cx.update(|cx| (rf_win::default_fm::is_enabled(rf_win::default_fm::CLASSES), cx.try_global::<Settings>().is_some_and(|s| s.dock_enabled)));
+            let now = cx.update(|cx| {
+                let s = cx.try_global::<Settings>();
+                (
+                    rf_win::default_fm::is_enabled(rf_win::default_fm::CLASSES),
+                    s.is_some_and(|s| s.dock_enabled),
+                    s.is_some_and(|s| s.dock_win_search),
+                )
+            });
             // (the file manager's process also asks whether the dock it would leave Win+E to is there at all)
             let answers = if role == Role::Main && now.1 { cx.background_executor().spawn(async { crate::dock::control::is_running() }).await } else { true };
             let was = DOCK_ANSWERS.swap(answers, std::sync::atomic::Ordering::Relaxed);
             if role == Role::Main && now.0 && now.1 && was != answers {
                 log::info!("keys: the dock {}", if answers { "answers again: Win+E is left to it" } else { "does not answer: the file manager takes Win+E" });
             }
-            let now = (now.0, now.1, answers);
+            let now = (now.0, now.1, now.2, answers);
             if last.is_some_and(|l| l != now) || was != answers {
                 cx.update(|cx| apply(cx, role));
             }
@@ -514,7 +530,8 @@ fn apply(cx: &mut App, role: Role) {
     };
     let dock_enabled = dock_in_charge(role, cx.try_global::<Settings>().is_some_and(|s| s.dock_enabled), DOCK_ANSWERS.load(std::sync::atomic::Ordering::Relaxed));
     let win_e = win_e_wanted(role, rf_win::default_fm::is_enabled(rf_win::default_fm::CLASSES), dock_enabled);
-    if !win && !alt && !win_e {
+    let win_search = win_search_wanted(role, cx.try_global::<Settings>().is_some_and(|s| s.dock_win_search), dock_enabled);
+    if !win && !alt && !win_e && !win_search {
         stop_because(cx, "both settings are off");
         if role == Role::Dock {
             note_hook(win, alt, true);
@@ -525,14 +542,13 @@ fn apply(cx: &mut App, role: Role) {
         start(cx);
     }
     let combos = role == Role::Dock && combos_wanted(win, super::live::current());
-    let win_search = cx.try_global::<Settings>().is_some_and(|s| s.dock_win_search);
     let host = cx.global_mut::<KeysHost>();
     host.service.set_combos(combos);
     host.service.set_win_e(win_e);
     // (the dock stands in for Windows' taskbar, whose Win+1 .. Win+9 then do nothing: issue 91, beside Explorer too)
     host.service.set_digits(role == Role::Dock && win && dock_enabled);
-    // (Win+S and Win+Q only when asked for: Windows' search is what they always opened)
-    host.service.set_search(role == Role::Dock && win && dock_enabled && win_search);
+    // Win+S and Win+Q open FeatherFiles search (Dock search/Start or Quick Search when Dock is off)
+    host.service.set_search(win_search);
     match host.service.set_wanted(win, alt) {
         Ok(()) => {
             // the one line that says the layer is ready and what it does now (again when that changes, e.g. Explorer came back)
@@ -1055,6 +1071,17 @@ mod tests {
         assert!(windows_switcher_takes_full_screen(true, None), "the host has not looked yet: left to Windows, as before");
         assert!(!windows_switcher_takes_full_screen(true, Some(Shell)), "as the shell nothing else answers Alt+Tab: ours opens");
         assert!(!windows_switcher_takes_full_screen(false, Some(Beside)) && !windows_switcher_takes_full_screen(false, Some(Shell)));
+    }
+
+    #[test]
+    fn win_search_wanted_follows_role_and_setting() {
+        use super::{Role, win_search_wanted};
+        assert!(win_search_wanted(Role::Dock, true, true));
+        assert!(win_search_wanted(Role::Dock, true, false));
+        assert!(!win_search_wanted(Role::Main, true, true));
+        assert!(win_search_wanted(Role::Main, true, false));
+        assert!(!win_search_wanted(Role::Dock, false, true));
+        assert!(!win_search_wanted(Role::Main, false, false));
     }
 
     #[test]

@@ -8,7 +8,7 @@ use serde::Deserialize;
 
 use crate::addons::{FileRef, Maker};
 
-pub const MANIFEST_URL: &str = "https://raw.githubusercontent.com/AyoubBourhfella/FeatherFiles/main/themes.json";
+pub const MANIFEST_URL: &str = "https://raw.githubusercontent.com/AyoubBourhfella/FeatherFiles/master/themes.json";
 
 /// A `theme.toml` is a few KB of colours: a download that goes past this is not one, and is stopped.
 const MAX_FILE: u64 = 256 * 1024;
@@ -154,7 +154,7 @@ mod tests {
             assert!(valid_id(&t.id), "{}", t.id);
             // (ours sit in themes\<id>, the community's converted ones in themes\zed\<id>)
             let rel = if t.maker() == Maker::Community { format!("zed/{}", t.id) } else { t.id.clone() };
-            assert_eq!(t.file.url, format!("https://raw.githubusercontent.com/gelenmedya/rustyfiles/main/themes/{rel}/theme.toml"));
+            assert_eq!(t.file.url, format!("https://raw.githubusercontent.com/AyoubBourhfella/FeatherFiles/master/themes/{rel}/theme.toml"));
             assert!(t.appearance.as_deref().is_none_or(|a| a == "dark" || a == "light"), "{}: appearance", t.id);
             let bytes = std::fs::read(repo_root().join("themes").join(&rel).join("theme.toml")).unwrap_or_else(|e| panic!("{}: {e}", t.id));
             assert_eq!(sha_of(&bytes), t.file.sha256, "{}: the list's SHA-256 is not the file's", t.id);

@@ -10,7 +10,7 @@ name: Build cache
 # the cache for the current state already exists, a job ends after looking it up.
 on:
   push:
-    branches: [main]
+    branches: [master]
     paths:
       - Cargo.lock
       - "**/Cargo.toml"

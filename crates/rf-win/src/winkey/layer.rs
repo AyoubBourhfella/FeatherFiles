@@ -129,7 +129,7 @@ impl KeyLayer {
         let mut taken = false;
         // (with only Win+E wanted the Windows key is watched for that chord alone: its tap stays Windows')
         let win_key = self.shared.win_on();
-        if (win_key || self.shared.win_e_on()) && !stale {
+        if (win_key || self.shared.win_e_on() || self.shared.search_on()) && !stale {
             let shell_combos = win_key && self.shared.combos_on();
             // About to decide on a chord with a Windows key believed down: ask the keyboard once.
             // If neither Windows key is down, the belief is stale, so let the typing pass.
@@ -154,7 +154,7 @@ impl KeyLayer {
                     if (shell_combos && c != super::machine::Combo::Search)
                         || (c == super::machine::Combo::Explorer && self.shared.win_e_on())
                         || (matches!(c, super::machine::Combo::App(_)) && win_key && self.shared.digits_on())
-                        || (c == super::machine::Combo::Search && win_key && self.shared.search_on()) =>
+                        || (c == super::machine::Combo::Search && self.shared.search_on()) =>
                 {
                     // one mask for the hold: the system will see the Windows key go down and up with nothing between
                     if !self.combo_masked {
@@ -980,6 +980,21 @@ mod tests {
         r.feed.push_raw(VK_LSHIFT, SCAN_SHIFT, 0, false);
         r.win_up(VK_LWIN);
         assert_eq!(r.posted(), vec![Posted::WinCombo(Combo::Snip)]);
+    }
+
+    #[test]
+    fn win_s_and_win_q_work_without_owning_windows_key_tap() {
+        use crate::winkey::machine::{Combo, VK_Q};
+        const SCAN_Q: u32 = 0x10;
+        let mut r = rig_with(false, false, false);
+        r.shared.set_search(true);
+        for (key, scan) in [(KEY_S, SCAN_S), (VK_Q, SCAN_Q)] {
+            r.win_down(VK_LWIN);
+            assert!(r.feed.push_raw(key, scan, 0, true), "Win+S/Q pressed: swallowed");
+            assert!(r.feed.push_raw(key, scan, 0, false), "Win+S/Q released: swallowed");
+            r.win_up(VK_LWIN);
+        }
+        assert_eq!(r.posted(), vec![Posted::WinCombo(Combo::Search), Posted::WinCombo(Combo::Search)]);
     }
 
     #[test]
