@@ -141,6 +141,8 @@ gpui_kit::actions!(
         SortSizeLargestFirst,
         SortSizeSmallestFirst,
         ToggleFilter,
+        CompareFolders,
+        SwitchSession,
     ]
 );
 

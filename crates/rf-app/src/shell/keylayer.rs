@@ -476,7 +476,7 @@ struct ElevatedBridge {
     state: parking_lot::Mutex<rf_elevate::keys_proto::KeysState>,
     ctrl_tx: parking_lot::Mutex<Option<std::sync::mpsc::Sender<rf_elevate::keys_proto::KeysCtrl>>>,
     client: parking_lot::Mutex<Option<Arc<rf_elevate::win::ElevatedKeysClient>>>,
-    wake_mu: parking_lot::Mutex<bool>,
+    wake_mu: parking_lot::Mutex<u64>,
     wake_cv: parking_lot::Condvar,
 }
 
@@ -488,7 +488,7 @@ impl ElevatedBridge {
             state: parking_lot::Mutex::new(rf_elevate::keys_proto::KeysState::default()),
             ctrl_tx: parking_lot::Mutex::new(None),
             client: parking_lot::Mutex::new(None),
-            wake_mu: parking_lot::Mutex::new(false),
+            wake_mu: parking_lot::Mutex::new(0),
             wake_cv: parking_lot::Condvar::new(),
         })
     }
@@ -500,7 +500,7 @@ impl ElevatedBridge {
             state: parking_lot::Mutex::new(rf_elevate::keys_proto::KeysState::default()),
             ctrl_tx: parking_lot::Mutex::new(None),
             client: parking_lot::Mutex::new(None),
-            wake_mu: parking_lot::Mutex::new(false),
+            wake_mu: parking_lot::Mutex::new(0),
             wake_cv: parking_lot::Condvar::new(),
         });
         let b = bridge.clone();
@@ -514,10 +514,28 @@ impl ElevatedBridge {
         self.active.load(std::sync::atomic::Ordering::Acquire)
     }
 
+    fn wake(&self) {
+        let mut seq = self.wake_mu.lock();
+        *seq = seq.wrapping_add(1);
+        self.wake_cv.notify_all();
+    }
+
+    fn wake_seq(&self) -> u64 {
+        *self.wake_mu.lock()
+    }
+
     fn update_state(&self, s: rf_elevate::keys_proto::KeysState) {
-        *self.state.lock() = s;
+        let was_wanted = {
+            let mut g = self.state.lock();
+            let w = g.any_wanted();
+            *g = s;
+            w
+        };
         if let Some(tx) = self.ctrl_tx.lock().as_ref() {
             let _ = tx.send(rf_elevate::keys_proto::KeysCtrl::State(s));
+        }
+        if !was_wanted && s.any_wanted() {
+            self.wake();
         }
     }
 
@@ -529,11 +547,7 @@ impl ElevatedBridge {
 
     fn shutdown(&self) {
         self.stop.store(true, std::sync::atomic::Ordering::Release);
-        {
-            let mut stopped = self.wake_mu.lock();
-            *stopped = true;
-            self.wake_cv.notify_all();
-        }
+        self.wake();
         if let Some(tx) = self.ctrl_tx.lock().take() {
             let _ = tx.send(rf_elevate::keys_proto::KeysCtrl::Stop);
         }
@@ -543,10 +557,10 @@ impl ElevatedBridge {
         self.active.store(false, std::sync::atomic::Ordering::Release);
     }
 
-    fn sleep_unless_stopped(&self, d: Duration) {
-        let mut stopped = self.wake_mu.lock();
-        if !*stopped && !self.stop.load(std::sync::atomic::Ordering::Acquire) {
-            let _ = self.wake_cv.wait_for(&mut stopped, d);
+    fn sleep_unless_woken(&self, seen: u64, d: Duration) {
+        let mut seq = self.wake_mu.lock();
+        if *seq == seen && !self.stop.load(std::sync::atomic::Ordering::Acquire) {
+            let _ = self.wake_cv.wait_for(&mut seq, d);
         }
     }
 
@@ -557,11 +571,12 @@ impl ElevatedBridge {
 
         let mut logged_outdated = false;
         while !bridge.stop.load(Ordering::Acquire) {
+            let seen = bridge.wake_seq();
             crate::admin_helper::refresh_state();
             let admin_on = crate::admin_helper::ON.load(Ordering::Relaxed);
             let wanted = bridge.state.lock().any_wanted();
             if !admin_on || !wanted {
-                bridge.sleep_unless_stopped(Duration::from_secs(5));
+                bridge.sleep_unless_woken(seen, Duration::from_secs(60));
                 continue;
             }
             match rf_elevate::win::connect_keys() {
@@ -608,7 +623,7 @@ impl ElevatedBridge {
                         *bridge.ctrl_tx.lock() = None;
                         *bridge.client.lock() = None;
                     }
-                    bridge.sleep_unless_stopped(Duration::from_secs(5));
+                    bridge.sleep_unless_woken(seen, Duration::from_secs(5));
                 }
                 Err(CallError::NoAnswer) => {
                     crate::admin_helper::OUTDATED.store(true, Ordering::Relaxed);
@@ -616,13 +631,13 @@ impl ElevatedBridge {
                         logged_outdated = true;
                         log::info!("keys: installed administrator helper does not support elevated shortcuts yet (update helper in Settings)");
                     }
-                    bridge.sleep_unless_stopped(Duration::from_secs(30));
+                    bridge.sleep_unless_woken(seen, Duration::from_secs(30));
                 }
                 Err(CallError::NoTask) => {
-                    bridge.sleep_unless_stopped(Duration::from_secs(10));
+                    bridge.sleep_unless_woken(seen, Duration::from_secs(60));
                 }
                 Err(_) => {
-                    bridge.sleep_unless_stopped(Duration::from_secs(10));
+                    bridge.sleep_unless_woken(seen, Duration::from_secs(10));
                 }
             }
         }
@@ -633,6 +648,8 @@ struct KeysHost {
     service: KeyService<LowLevelHook>,
     elevated: Arc<ElevatedBridge>,
     fallback_shared: Arc<Shared>,
+    deliver: Deliver,
+    snip_hotkey: Option<rf_win::snip::hotkey::SnipHotkey>,
     wanted: WantedKeys,
     log_only: bool,
     /// The last "ready" line written, so that the same state is not written again at every reload of the settings.
@@ -697,22 +714,32 @@ pub fn watch(cx: &mut App, role: Role) {
     cx.spawn(async move |cx| {
         let mut last = None;
         loop {
-            cx.background_executor().timer(Duration::from_secs(4)).await;
-            let now = cx.update(|cx| {
+            let poll_secs = if crate::settings::low_resource_mode() { 10 } else { 4 };
+            cx.background_executor().timer(Duration::from_secs(poll_secs)).await;
+            let (dock_enabled, win_search, snip_prtsc, snip_hk) = cx.update(|cx| {
                 let s = cx.try_global::<Settings>();
                 (
-                    rf_win::default_fm::is_enabled(rf_win::default_fm::CLASSES),
                     s.is_some_and(|s| s.dock_enabled),
                     s.is_some_and(|s| s.dock_win_search),
+                    s.is_some_and(|s| s.snip_printscreen),
+                    s.map(|s| s.snip_hotkey.clone()).unwrap_or_default(),
                 )
             });
-            // (the file manager's process also asks whether the dock it would leave Win+E to is there at all)
-            let answers = if role == Role::Main && now.1 { cx.background_executor().spawn(async { crate::dock::control::is_running() }).await } else { true };
+            // Both registry lookup and dock pipe probe run off the UI thread.
+            let (default_fm, answers) = cx
+                .background_executor()
+                .spawn(async move {
+                    (
+                        rf_win::default_fm::is_enabled(rf_win::default_fm::CLASSES),
+                        if role == Role::Main && dock_enabled { crate::dock::control::is_running() } else { true },
+                    )
+                })
+                .await;
             let was = DOCK_ANSWERS.swap(answers, std::sync::atomic::Ordering::Relaxed);
-            if role == Role::Main && now.0 && now.1 && was != answers {
+            if role == Role::Main && default_fm && dock_enabled && was != answers {
                 log::info!("keys: the dock {}", if answers { "answers again: Win+E is left to it" } else { "does not answer: the file manager takes Win+E" });
             }
-            let now = (now.0, now.1, now.2, answers);
+            let now = (default_fm, dock_enabled, win_search, answers, snip_prtsc, snip_hk);
             if last.is_some_and(|l| l != now) || was != answers {
                 cx.update(|cx| apply(cx, role));
             }
@@ -722,6 +749,27 @@ pub fn watch(cx: &mut App, role: Role) {
     .detach();
 }
 
+/// Wakes the elevated shortcut bridge immediately after the administrator helper is toggled or updated.
+pub fn wake_elevated(cx: &mut App) {
+    if let Some(host) = cx.try_global::<KeysHost>() {
+        host.elevated.wake();
+    }
+}
+
+fn sync_snip_hotkey(host: &mut KeysHost) {
+    let want = host.wanted.combos && !host.elevated.is_active() && !host.log_only;
+    if want && host.snip_hotkey.is_none() {
+        let deliver = host.deliver.clone();
+        host.snip_hotkey = rf_win::snip::hotkey::SnipHotkey::start(Arc::new(move || {
+            if !crate::snip::is_busy_atomic() {
+                deliver(Posted::WinCombo(Combo::Snip));
+            }
+        }));
+    } else if !want && host.snip_hotkey.is_some() {
+        host.snip_hotkey = None;
+    }
+}
+
 fn apply(cx: &mut App, role: Role) {
     let _ = ROLE.set(role);
     let (win, alt) = match role {
@@ -729,6 +777,8 @@ fn apply(cx: &mut App, role: Role) {
         Role::Main => (false, false),
     };
     let dock_enabled = dock_in_charge(role, cx.try_global::<Settings>().is_some_and(|s| s.dock_enabled), DOCK_ANSWERS.load(std::sync::atomic::Ordering::Relaxed));
+    let owns_snip = role == Role::Dock || !dock_enabled;
+    crate::snip::sync_hotkeys(cx, owns_snip);
     let win_e = win_e_wanted(role, rf_win::default_fm::is_enabled(rf_win::default_fm::CLASSES), dock_enabled);
     let win_search = win_search_wanted(role, cx.try_global::<Settings>().is_some_and(|s| s.dock_win_search), dock_enabled);
     if !win && !alt && !win_e && !win_search {
@@ -746,6 +796,8 @@ fn apply(cx: &mut App, role: Role) {
     let host = cx.global_mut::<KeysHost>();
     host.wanted = WantedKeys { win, alt, combos, win_e, digits, search: win_search };
     host.elevated.update_state(host.wanted.into_proto(false, host.log_only));
+    host.elevated.wake();
+    sync_snip_hotkey(host);
 
     let mut line = ready_line(win, alt, combos, host.log_only);
     if win_e && !combos {
@@ -817,6 +869,7 @@ pub fn shell_changed(cx: &mut App) {
 
 /// Removes the hook and everything that served it, because the host ends. Safe to call at any time.
 pub fn stop(cx: &mut App) {
+    crate::snip::sync_hotkeys(cx, false);
     stop_because(cx, "the host is ending");
 }
 
@@ -844,7 +897,7 @@ fn start(cx: &mut App) {
     } else {
         ElevatedBridge::disabled()
     };
-    let service = KeyService::system(deliver, log_only);
+    let service = KeyService::system(deliver.clone(), log_only);
     let fallback_shared = Arc::new(Shared::new(Arc::new(rf_win::winkey::Clock::real()), log_only));
     let posts = cx.spawn(async move |cx| {
         while let Some(p) = rx.next().await {
@@ -863,6 +916,8 @@ fn start(cx: &mut App) {
         service,
         elevated,
         fallback_shared,
+        deliver,
+        snip_hotkey: None,
         wanted: WantedKeys::default(),
         log_only,
         last_ready: String::new(),
@@ -879,6 +934,7 @@ fn beat_once(cx: &mut App) -> bool {
     let fullscreen = windows_switcher_takes_full_screen(crate::dock::is_fullscreen(cx), super::live::current());
     let host = cx.global_mut::<KeysHost>();
     let proto_state = host.wanted.into_proto(fullscreen, host.log_only);
+    sync_snip_hotkey(host);
     if host.elevated.is_active() {
         if host.service.shared().is_some() {
             host.service.stop_because("the administrator helper handles the keyboard layer");

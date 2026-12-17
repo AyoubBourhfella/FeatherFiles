@@ -34,24 +34,31 @@
 //! | `toolbar.rs` | Bölge / Pencere / Tam ekran and the close button, on HyperGlass |
 //! | `notice.rs` | "Panoya kopyalandı" and Kaydet, in the dock's tone |
 
+mod annotate;
 mod finish;
 mod notice;
 mod overlay;
+mod pin;
 pub mod plan;
 mod toolbar;
 
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+use futures::StreamExt as _;
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use rf_core::desktop::geom::Rect;
 use rf_win::desktop::monitors::MonitorInfo;
 use rf_win::snip::capture::Captured;
 use rf_win::snip::escape::EscapeGrab;
 use rf_win::snip::geom::Monitor;
+use rf_win::snip::hotkey::{SnipHotkey, VK_SNAPSHOT};
 use rf_win::snip::model::Model;
 
-use crate::settings::Settings;
+use crate::settings::{Settings, SnipFormat};
 use crate::t;
 use finish::Source;
 use notice::NoticeView;
@@ -68,10 +75,102 @@ pub fn is_arg(first: Option<&str>) -> bool {
 
 /// A picture is being taken (between the key and the overlay).
 static CAPTURING: AtomicBool = AtomicBool::new(false);
+/// An interactive snip overlay session is currently open.
+static SESSION_UP: AtomicBool = AtomicBool::new(false);
 /// Threads that are cutting and copying (between the release and the notice).
-static WORKING: AtomicUsize = AtomicUsize::new(0);
+pub(crate) static WORKING: AtomicUsize = AtomicUsize::new(0);
 /// This process is `--snip`: it ends when the snip is over.
 static STANDALONE: AtomicBool = AtomicBool::new(false);
+/// Delay timer (in seconds: 0, 3, or 5) chosen on the snip toolbar.
+static DELAY_SECS: AtomicU8 = AtomicU8::new(0);
+
+/// Returns the currently selected snip delay in seconds (`0`, `3`, or `5`).
+pub fn delay_secs() -> u8 {
+    DELAY_SECS.load(Ordering::Relaxed)
+}
+
+/// Cycles snip delay `0 -> 3 -> 5 -> 0` and returns the new value.
+pub fn cycle_delay() -> u8 {
+    let cur = DELAY_SECS.load(Ordering::Relaxed);
+    let next = match cur {
+        0 => 3,
+        3 => 5,
+        _ => 0,
+    };
+    DELAY_SECS.store(next, Ordering::Relaxed);
+    next
+}
+
+/// Closes the current snip overlay immediately and triggers a fresh snip after `secs` seconds.
+pub fn recapture_after_delay(secs: u8, cx: &mut App) {
+    let _ = close_session(cx);
+    start_after(Duration::from_secs(u64::from(secs.max(1))), cx);
+}
+
+struct UserSnipHotkeys {
+    tx: futures::channel::mpsc::UnboundedSender<()>,
+    _task: Task<()>,
+    prtsc: Option<SnipHotkey>,
+    custom: Option<(String, SnipHotkey)>,
+}
+
+impl Global for UserSnipHotkeys {}
+
+/// Keeps optional PrintScreen and custom snip hotkeys synchronized with Settings.
+/// Only one process (`own_global_snip == true`) should hold these at a time (Dock when active, else Main).
+pub fn sync_hotkeys(cx: &mut App, own_global_snip: bool) {
+    if !own_global_snip {
+        if cx.has_global::<UserSnipHotkeys>() {
+            cx.remove_global::<UserSnipHotkeys>();
+        }
+        return;
+    }
+    let (want_prtsc, want_custom) = cx
+        .try_global::<Settings>()
+        .map_or((false, String::new()), |s| (s.snip_printscreen, s.snip_hotkey.trim().to_string()));
+    if !want_prtsc && want_custom.is_empty() {
+        if cx.has_global::<UserSnipHotkeys>() {
+            cx.remove_global::<UserSnipHotkeys>();
+        }
+        return;
+    }
+    if !cx.has_global::<UserSnipHotkeys>() {
+        let (tx, mut rx) = futures::channel::mpsc::unbounded::<()>();
+        let task = cx.spawn(async move |cx| {
+            while rx.next().await.is_some() {
+                cx.update(start);
+            }
+        });
+        cx.set_global(UserSnipHotkeys { tx, _task: task, prtsc: None, custom: None });
+    }
+    let host = cx.global_mut::<UserSnipHotkeys>();
+    let tx = host.tx.clone();
+    if want_prtsc {
+        if host.prtsc.is_none() {
+            let t = tx.clone();
+            host.prtsc = SnipHotkey::start_combo(Default::default(), VK_SNAPSHOT, Arc::new(move || {
+                if !is_busy_atomic() {
+                    let _ = t.unbounded_send(());
+                }
+            }));
+        }
+    } else {
+        host.prtsc = None;
+    }
+    if want_custom.is_empty() {
+        host.custom = None;
+    } else if host.custom.as_ref().is_none_or(|(spec, _)| *spec != want_custom) {
+        host.custom = SnipHotkey::parse_snip_shortcut(&want_custom).and_then(|(mods, vk)| {
+            let t = tx.clone();
+            SnipHotkey::start_combo(mods, vk, Arc::new(move || {
+                if !is_busy_atomic() {
+                    let _ = t.unbounded_send(());
+                }
+            }))
+            .map(|hk| (want_custom, hk))
+        });
+    }
+}
 
 /// What the overlay's windows share: the model (the mode, the drag, the highlight) and the pictures.
 pub struct State {
@@ -115,7 +214,7 @@ fn work_begin() {
 }
 
 /// ... to here.
-fn work_end(cx: &mut App) {
+pub(crate) fn work_end(cx: &mut App) {
     WORKING.fetch_sub(1, Ordering::Relaxed);
     ended(cx);
 }
@@ -203,6 +302,11 @@ fn fail(why: &str, monitors: &[Monitor], cx: &mut App) {
 /// Whether a capture or an interactive snip overlay is currently active.
 pub fn active(cx: &App) -> bool {
     CAPTURING.load(Ordering::Relaxed) || cx.has_global::<Session>()
+}
+
+/// Thread-safe check used by the kernel hotkey thread to avoid duplicate triggers while a snip is capturing or active.
+pub fn is_busy_atomic() -> bool {
+    CAPTURING.load(Ordering::Relaxed) || SESSION_UP.load(Ordering::Relaxed)
 }
 
 /// A snip may start unless a picture is being taken, an overlay is up or a copy is being made (a notice does not hold one back).
@@ -305,6 +409,10 @@ fn begin(captured: Captured, cx: &mut App) {
     let fg0 = rf_win::snip::place::foreground();
     let fg0_ours = fg0 != 0 && rf_win::snip::place::is_ours(fg0);
     let mut guard = plan::SessionWatch::new_with_ours(fg0, fg0_ours, rf_win::snip::place::screen_signature());
+    let placed_hwnds: Vec<isize> = placed.iter().map(|(h, _)| *h).collect();
+    let placed_flag = std::sync::Arc::new(AtomicBool::new(false));
+    let watch_hwnds = placed_hwnds.clone();
+    let watch_placed = placed_flag.clone();
     let esc = cx.spawn(async move |cx| {
         let mut watch = plan::EscWatch::default();
         loop {
@@ -317,6 +425,9 @@ fn begin(captured: Captured, cx: &mut App) {
                 if pressed {
                     cancel(cx);
                     return false;
+                }
+                if watch_placed.load(Ordering::Acquire) {
+                    rf_win::snip::place::raise_above_topmost(&watch_hwnds, toolbar_hwnd);
                 }
                 // nothing else ends an overlay nobody is looking at
                 let fg = rf_win::snip::place::foreground();
@@ -334,6 +445,7 @@ fn begin(captured: Captured, cx: &mut App) {
             }
         }
     });
+    SESSION_UP.store(true, Ordering::Release);
     cx.set_global(Session { state, overlays, toolbar, _tasks: vec![esc], _escape: grab });
 
     // the style, the procedure, the place and the show: from the message loop, the overlays first and the toolbar above them
@@ -366,6 +478,8 @@ fn begin(captured: Captured, cx: &mut App) {
                 let _ = h.update(cx, |v, _, cx| v.start_glass(cx));
             });
         }
+        rf_win::snip::place::raise_above_topmost(&placed_hwnds, toolbar_hwnd);
+        placed_flag.store(true, Ordering::Release);
     })
     .detach();
 }
@@ -373,8 +487,10 @@ fn begin(captured: Captured, cx: &mut App) {
 /// The overlay's windows close and the session ends. Returns what it held, so that the caller can still use its state.
 fn close_session(cx: &mut App) -> Option<Session> {
     if !cx.has_global::<Session>() {
+        SESSION_UP.store(false, Ordering::Release);
         return None;
     }
+    SESSION_UP.store(false, Ordering::Release);
     let s = cx.remove_global::<Session>();
     for h in &s.overlays {
         let _ = h.update(cx, |v, window, _| {
@@ -408,13 +524,22 @@ fn take(region: Rect, cx: &mut App) {
     };
     drop(session);
     let on = plan::notice_monitor(&region, &monitors);
-    let autosave = cx.try_global::<Settings>().is_some_and(|s| s.snip_autosave);
+    let (autosave, format, custom_dir) = cx.try_global::<Settings>().map_or((false, rf_win::snip::encode::FileFormat::Png, None), |s| {
+        (
+            s.snip_autosave,
+            s.snip_format.to_win(),
+            (!s.snip_save_dir.trim().is_empty()).then(|| PathBuf::from(s.snip_save_dir.trim())),
+        )
+    });
     work_begin();
     let (tx, rx) = futures::channel::oneshot::channel();
     let spawned = std::thread::Builder::new().name("rf-snip-copy".into()).spawn(move || {
-        let made = finish::run(&sources, region, autosave);
+        let made = finish::run(&sources, region, autosave, format, custom_dir.as_deref());
         // (the pictures go with this thread: the memory is back before the notice has been read)
         drop(sources);
+        if crate::settings::low_resource_mode() {
+            rf_win::memory::trim_working_set();
+        }
         let _ = tx.send(made);
     });
     if let Err(e) = spawned {
@@ -483,9 +608,22 @@ fn close_notice(cx: &mut App) {
     ended(cx);
 }
 
-/// The Settings page's card for the one setting.
+/// The Settings page's cards for screen snip.
 pub fn settings_cards(p: &crate::theme::Palette, s: &Settings) -> Vec<AnyElement> {
     use gpui_kit::assets::IconName as L;
+    use gpui_kit::component::h_flex;
+    let current_hotkey = s.snip_hotkey.clone();
+    let current_dir = s.snip_save_dir.clone();
+    let dir_desc = if current_dir.trim().is_empty() {
+        t!("Varsayılan: Resimler\\Ekran Görüntüleri klasörü kullanılır.").to_string()
+    } else {
+        current_dir.clone()
+    };
+    let hotkey_desc = if current_hotkey.trim().is_empty() {
+        t!("Örneğin ctrl-alt-s veya prtsc yazabilirsiniz. Boş bırakılırsa kapalıdır.").to_string()
+    } else {
+        format!("{}: {}", t!("Etkin kısayol"), current_hotkey)
+    };
     vec![
         crate::settings_view::section(p, t!("Ekran alıntısı")),
         crate::settings_view::card(
@@ -494,6 +632,89 @@ pub fn settings_cards(p: &crate::theme::Palette, s: &Settings) -> Vec<AnyElement
             t!("Her alıntıyı Resimler içindeki Ekran Görüntüleri klasörüne kaydet"),
             Some(t!("Kapalıyken alıntı yalnızca panoya kopyalanır; bildirimdeki Kaydet düğmesi onu elle kaydeder. Açıkken her alıntı ayrıca Ekran alıntısı YYYY-AA-GG SSddss.png adıyla kaydedilir. Ekran alıntısı Explorer çalışmıyorken Win+Shift+S ile (Windows tuşu anahtarı açıkken), Dock'un denetim merkezindeki düğmeyle ya da rustyfiles.exe --snip ile başlar.")),
             crate::settings_view::sw("snip-autosave", p, s.snip_autosave, |s, v| s.snip_autosave = v),
+        ),
+        crate::settings_view::card(
+            p,
+            L::Camera,
+            t!("PrintScreen tuşu ile ekran alıntısı"),
+            Some(t!("Açıkken PrintScreen tuşuna basınca (Windows veya başka bir program tutmuyorsa) FeatherFiles ekran alıntısı başlar.")),
+            crate::settings_view::sw("snip-prtsc", p, s.snip_printscreen, |s, v| s.snip_printscreen = v),
+        ),
+        crate::settings_view::card(
+            p,
+            L::Keyboard,
+            t!("Özel ekran alıntısı kısayolu"),
+            Some(&hotkey_desc),
+            crate::settings_view::button(
+                "snip-hotkey-btn",
+                p,
+                if current_hotkey.trim().is_empty() { t!("Ayarla…") } else { t!("Değiştir…") },
+                move |window, cx| {
+                    let initial = current_hotkey.clone();
+                    crate::prompt::show(
+                        t!("Özel ekran alıntısı kısayolu"),
+                        Some(t!("Örnek: ctrl-alt-s, alt-shift-a. Kaldırmak için kutuyu boş bırakın.").to_string()),
+                        Some((initial, String::new())),
+                        vec![
+                            crate::prompt::Button::new(t!("Kaydet"), crate::prompt::Kind::Primary, |text, _, cx| {
+                                let raw = text.unwrap_or_default().trim().to_string();
+                                if !raw.is_empty() && SnipHotkey::parse_snip_shortcut(&raw).is_none() {
+                                    return Err(t!("Geçerli bir kısayol yazın (ör. ctrl-alt-s veya prtsc).").to_string());
+                                }
+                                crate::settings::update(cx, move |st| st.snip_hotkey = raw.clone());
+                                Ok(())
+                            }),
+                            crate::prompt::Button::cancel(),
+                        ],
+                        window,
+                        cx,
+                    );
+                },
+            ),
+        ),
+        crate::settings_view::card(
+            p,
+            L::FileImage,
+            t!("Kayıt biçimi"),
+            Some(t!("Kaydedilen ekran alıntısı dosyalarının biçimi (pano kopyası her zaman yüksek uyumluluk için PNG kalır).")),
+            crate::settings_view::dropdown(
+                "snip-format",
+                p,
+                s.snip_format,
+                vec![
+                    (SnipFormat::Png, "PNG".into()),
+                    (SnipFormat::Jpeg, "JPEG".into()),
+                    (SnipFormat::Webp, "WebP".into()),
+                ],
+                |s, v| s.snip_format = v,
+            ),
+        ),
+        crate::settings_view::card(
+            p,
+            L::FolderOpen,
+            t!("Kayıt klasörü"),
+            Some(&dir_desc),
+            h_flex()
+                .gap_2()
+                .child(crate::settings_view::button("snip-dir-pick", p, t!("Seç…"), |_, cx| {
+                    let (tx, rx) = futures::channel::oneshot::channel::<Option<std::path::PathBuf>>();
+                    let title = t!("Ekran alıntısı klasörü seç").to_string();
+                    rf_win::sta::run(move |owner| {
+                        let _ = tx.send(rf_win::dialogs::pick(owner, &title, rf_win::dialogs::Pick::Folder));
+                    });
+                    cx.spawn(async move |cx| {
+                        let Ok(Some(dir)) = rx.await else { return };
+                        let s = dir.to_string_lossy().into_owned();
+                        cx.update(|cx| crate::settings::update(cx, move |st| st.snip_save_dir = s));
+                    })
+                    .detach();
+                }))
+                .when(!current_dir.trim().is_empty(), |d| {
+                    d.child(crate::settings_view::button("snip-dir-reset", p, t!("Sıfırla"), |_, cx| {
+                        crate::settings::update(cx, |st| st.snip_save_dir.clear());
+                    }))
+                })
+                .into_any_element(),
         ),
     ]
 }

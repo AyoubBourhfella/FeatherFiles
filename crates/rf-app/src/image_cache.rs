@@ -149,8 +149,20 @@ fn share_icon(key: u64, img: &Arc<RenderImage>) {
     }
 }
 
+fn clear_map<K, V>(cell: &OnceLock<Mutex<HashMap<K, V>>>) {
+    if let Some(m) = cell.get()
+        && let Ok(mut g) = m.lock()
+    {
+        g.clear();
+    }
+}
+
 pub(crate) fn trim_shared_caches() {
     forget_shared_icons();
+    clear_map(&FOLDER_CHECK_DONE);
+    clear_map(&NAMES_ICON_DONE);
+    clear_map(&CUSTOM_ICON_DONE);
+    clear_map(&TS_CHECK_DONE);
 }
 
 fn forget_shared_icons() {
@@ -282,6 +294,15 @@ pub(crate) fn to_render_image(b: &Bgra) -> Option<Arc<RenderImage>> {
     Some(Arc::new(RenderImage::new(vec![image::Frame::new(buf)])))
 }
 
+fn into_render_image(b: Arc<Bgra>) -> Option<Arc<RenderImage>> {
+    let (w, h, data) = match Arc::try_unwrap(b) {
+        Ok(owned) => (owned.width, owned.height, owned.data),
+        Err(shared) => (shared.width, shared.height, shared.data.clone()),
+    };
+    let buf = image::RgbaImage::from_raw(w, h, data)?;
+    Some(Arc::new(RenderImage::new(vec![image::Frame::new(buf)])))
+}
+
 impl ImageCache {
     pub fn new(cx: &mut Context<Self>) -> Self {
         Self::make(false, cx)
@@ -294,7 +315,11 @@ impl ImageCache {
 
     fn make(foreground: bool, cx: &mut Context<Self>) -> Self {
         let (tx, mut rx) = mpsc::unbounded::<Response>();
-        let workers = std::thread::available_parallelism().map(|n| (n.get() / 4).clamp(2, 4)).unwrap_or(2);
+        let workers = if crate::settings::ultra_resource_mode() {
+            1
+        } else {
+            std::thread::available_parallelism().map(|n| (n.get() / 4).clamp(2, 4)).unwrap_or(2)
+        };
         // video thumbnails from our own engine (rf-win does not know it; see video_thumb.rs)
         crate::video_thumb::register();
         let pool = ThumbPool::with_priority(workers, foreground, move |r| {
@@ -321,10 +346,10 @@ impl ImageCache {
                             if !matches!(c.map.get(&r.key), Some(Slot::Pending)) {
                                 continue;
                             }
-                            let slot = match r.image.as_deref().and_then(to_render_image) {
+                            let bytes = r.image.as_ref().map_or(0, |b| b.data.len());
+                            let slot = match r.image.and_then(into_render_image) {
                                 Some(img) => {
                                     if let Some(u) = c.thumb_use.get_mut(&r.key) {
-                                        let bytes = r.image.as_ref().map_or(0, |b| b.data.len());
                                         c.thumb_cost = c.thumb_cost - cost(u.1) + cost(bytes);
                                         u.1 = bytes;
                                         c.thumb_ready += 1;

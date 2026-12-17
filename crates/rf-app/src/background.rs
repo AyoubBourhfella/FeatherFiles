@@ -31,14 +31,24 @@ pub fn quitting() -> bool {
     QUITTING.load(Ordering::Relaxed)
 }
 
-fn labels() -> rf_win::tray::Labels {
+fn labels(game_mode_on: bool) -> rf_win::tray::Labels {
     rf_win::tray::Labels {
         tooltip: "FeatherFiles".into(),
         open: t!("FeatherFiles'ı aç").into(),
         new_window: t!("Yeni pencere").into(),
         settings: t!("Ayarlar").into(),
+        game_mode: t!("Oyun modu").into(),
+        game_mode_checked: game_mode_on,
         quit: t!("Çıkış").into(),
     }
+}
+
+/// Refreshes tray menu checkmarks/labels when settings or active Game Mode state changes.
+pub fn refresh_tray_labels(s: &crate::settings::Settings) {
+    if side_process() || !TRAY_ON.load(Ordering::Relaxed) {
+        return;
+    }
+    rf_win::tray::show(labels(s.game_mode_manual || crate::settings::game_mode_active()));
 }
 
 /// Bu süreç DirectLook: rustyfiles'ın bildirim alanı simgesi gösterilmez (DirectLook'un kendisi var).
@@ -100,7 +110,8 @@ pub fn sync_tray(on: bool) {
         return;
     }
     if on {
-        rf_win::tray::show(labels());
+        let gm = crate::settings::game_mode_active();
+        rf_win::tray::show(labels(gm));
     } else {
         rf_win::tray::hide();
     }
@@ -156,6 +167,15 @@ fn on_tray(e: rf_win::tray::TrayEvent, cx: &mut App) {
         TrayEvent::NewWindow => crate::open_main_window(Some(rf_core::Location::Home), None, None, cx),
         TrayEvent::Settings => {
             crate::workspace::show_settings(cx);
+        }
+        TrayEvent::ToggleGameMode => {
+            let enabling = !cx.global::<crate::settings::Settings>().game_mode_manual;
+            crate::settings::update(cx, |s| s.game_mode_manual = enabling);
+            if enabling {
+                crate::image_cache::trim_shared_caches();
+                crate::thumb_cache::clear_all(cx);
+                std::thread::spawn(rf_win::memory::trim_working_set);
+            }
         }
         TrayEvent::Quit => quit_all(cx),
     }

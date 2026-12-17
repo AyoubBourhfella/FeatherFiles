@@ -197,6 +197,47 @@ pub const CLOCK_PAD: f32 = 8.0;
 /// The clock block's height (its click target).
 pub const CLOCK_H: f32 = 36.0;
 
+/// Width of the CPU/RAM two-line block on the right island (dock units).
+pub const SYSMON_RES_W: f32 = 62.0;
+/// Width of the optional GPU two-line block on the right island when a GPU is detected (dock units).
+pub const SYSMON_GPU_W: f32 = 44.0;
+/// Width of the download/upload two-line block on the right island (dock units).
+pub const SYSMON_NET_W: f32 = 76.0;
+/// Gap between telemetry columns when more than one is shown.
+pub const SYSMON_GAP: f32 = 6.0;
+
+/// Width of the telemetry content itself (0 when hidden or paused for fullscreen).
+pub fn sysmon_box_width(res: bool, has_gpu: bool, net: bool, suppressed: bool) -> f32 {
+    if suppressed || (!res && !net) {
+        return 0.0;
+    }
+    let mut cols = 0usize;
+    let mut w = 0.0;
+    if res {
+        w += SYSMON_RES_W;
+        cols += 1;
+        if has_gpu {
+            w += SYSMON_GPU_W;
+            cols += 1;
+        }
+    }
+    if net {
+        w += SYSMON_NET_W;
+        cols += 1;
+    }
+    w + cols.saturating_sub(1) as f32 * SYSMON_GAP
+}
+
+/// Total extra width added before the status buttons on the right island (content + trailing separator).
+pub fn sysmon_extra_width(res: bool, has_gpu: bool, net: bool, suppressed: bool) -> f32 {
+    let content = sysmon_box_width(res, has_gpu, net, suppressed);
+    if content <= 0.0 {
+        0.0
+    } else {
+        content + 2.0 * RIGHT_SEP_GAP + rf_win::dock::layout::SEPARATOR_WIDTH
+    }
+}
+
 pub fn clock_width(lines: &ClockLines) -> f32 {
     let chars = lines.time.chars().count().max(lines.date.chars().count()).max(CLOCK_MIN_CHARS);
     chars as f32 * CLOCK_CHAR + CLOCK_PAD
@@ -1087,5 +1128,23 @@ mod search_setting_tests {
         assert_eq!(icon - none, LOGO_GAP + SEARCH_BUTTON);
         assert_eq!(left_width_with(None, None, None), SIDE_PAD + LOGO + SIDE_PAD, "the logo alone");
         assert_eq!(left_width_with(Some(Search::Field), Some("12°"), None), SEARCH_LEFT + SEARCH_W + WEATHER_GAP + weather_width_lines("12°", None) + SIDE_PAD);
+    }
+}
+
+#[cfg(test)]
+mod sysmon_plan_tests {
+    use super::{SYSMON_GAP, SYSMON_GPU_W, SYSMON_NET_W, SYSMON_RES_W, sysmon_box_width, sysmon_extra_width};
+
+    #[test]
+    fn sysmon_width_is_zero_when_off_or_suppressed_by_fullscreen() {
+        assert_eq!(sysmon_box_width(false, true, false, false), 0.0);
+        assert_eq!(sysmon_extra_width(false, true, false, false), 0.0);
+        assert_eq!(sysmon_box_width(true, true, true, true), 0.0);
+        assert_eq!(sysmon_extra_width(true, true, true, true), 0.0);
+        assert_eq!(sysmon_box_width(true, false, false, false), SYSMON_RES_W);
+        assert_eq!(sysmon_box_width(true, true, false, false), SYSMON_RES_W + SYSMON_GAP + SYSMON_GPU_W);
+        assert_eq!(sysmon_box_width(false, true, true, false), SYSMON_NET_W);
+        assert_eq!(sysmon_box_width(true, true, true, false), SYSMON_RES_W + SYSMON_GAP + SYSMON_GPU_W + SYSMON_GAP + SYSMON_NET_W);
+        assert!(sysmon_extra_width(true, true, true, false) > sysmon_box_width(true, true, true, false));
     }
 }

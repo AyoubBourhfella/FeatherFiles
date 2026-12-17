@@ -3247,6 +3247,45 @@ impl FolderView {
                         let _ = tx.unbounded_send(Msg::Done(Ok(n)));
                         return;
                     }
+                    // 0. Streaming text search inside files (`content:text` or `in:text`)
+                    if !root.as_os_str().is_empty()
+                        && let Some(cq) = rf_core::content_search::parse_query(&query)
+                    {
+                        let _ = tx.unbounded_send(Msg::Stage(SearchStage::Walk));
+                        let mut es = Vec::with_capacity(32);
+                        let mut ps: Vec<Arc<std::path::Path>> = Vec::with_capacity(32);
+                        let n = rf_core::content_search::search_dir(
+                            &root,
+                            &cq,
+                            include_hidden,
+                            8 * 1024 * 1024,
+                            2_000,
+                            &|| cancel.load(Ordering::Relaxed),
+                            &mut |hit| {
+                                #[cfg(windows)]
+                                use std::os::windows::fs::MetadataExt;
+                                let Ok(m) = std::fs::metadata(&hit.path) else { return };
+                                let ms = |t: std::io::Result<std::time::SystemTime>| {
+                                    t.ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_millis() as i64)
+                                };
+                                #[cfg(windows)]
+                                let attrs = m.file_attributes();
+                                #[cfg(not(windows))]
+                                let attrs = 0u32;
+                                let (entry, parent) = tagged_hit(&hit.path, rf_core::EntryKind::File, m.len(), ms(m.modified()), ms(m.created()), attrs);
+                                es.push(entry);
+                                ps.push(parent);
+                                if es.len() >= 32 {
+                                    let _ = tx.unbounded_send(Msg::Hits(std::mem::take(&mut es), std::mem::take(&mut ps)));
+                                }
+                            },
+                        );
+                        if !es.is_empty() {
+                            let _ = tx.unbounded_send(Msg::Hits(es, ps));
+                        }
+                        let _ = tx.unbounded_send(Msg::Done(Ok(n)));
+                        return;
+                    }
                     // 1. our name index (milliseconds) when it covers this folder
                     let glob = query.contains(['*', '?']);
                     // What our own two searches read: "kind:video" as the list of that kind's extensions, so a search by kind
@@ -5960,11 +5999,11 @@ impl FolderView {
         // nested folders stopped at the second one, its third and fourth clicks were taken for a triple and a quadruple click).
         let second = is_second_click(ev.click_count);
         let double = second && completes_double(self.first_click.as_ref(), self.load_serial, Some(&name));
-        self.first_click = (!second).then(|| FirstClick { load: self.load_serial, name: Some(name) });
+        self.first_click = (plain && !second).then(|| FirstClick { load: self.load_serial, name: Some(name) });
         if !second {
             self.col_pick = None;
         }
-        if second && !double {
+        if skip_mismatched_second_click(plain, second, double) {
             // (it landed on this row because the listing changed under the pointer: the user did not aim at it, so it does not even
             // select it; after a click in another column it is that item's double click)
             self.finish_col_pick(cx);
@@ -5986,13 +6025,13 @@ impl FolderView {
             return;
         }
         if ev.modifiers.shift && ev.modifiers.control {
-            let anchor = self.anchor.unwrap_or(vi);
+            let anchor = self.anchor.or(self.cursor).unwrap_or(vi);
             self.focus_walk = false;
             self.cursor = Some(add_between(&mut self.selected, &self.visible, anchor, vi));
             self.anchor = Some(anchor);
             self.reveal_item(vi);
         } else if ev.modifiers.shift {
-            let anchor = self.anchor.unwrap_or(vi);
+            let anchor = self.anchor.or(self.cursor).unwrap_or(vi);
             self.select_range(anchor, vi);
             self.anchor = Some(anchor);
             self.reveal_item(vi);
@@ -6042,7 +6081,7 @@ impl FolderView {
     fn on_row_mouse_up(&mut self, vi: usize, ev: &MouseUpEvent, cx: &mut Context<Self>) {
         let Some(&ei) = self.visible.get(vi) else { return };
         // a press that did not become a drag: what it left for the release (`Release`)
-        if let Some(release) = self.drag_origin.as_ref().map(|press| press.on_release) {
+        if let Some(release) = self.drag_origin.as_mut().map(|press| std::mem::replace(&mut press.on_release, Release::Nothing)) {
             match release {
                 Release::Deselect(e) if e == ei => {
                     self.selected.remove(&ei);
@@ -11748,6 +11787,12 @@ fn completes_double(first: Option<&FirstClick>, load: u64, name: Option<&str>) -
     first.is_some_and(|f| f.load == load && f.name.as_deref() == name)
 }
 
+/// Only plain second clicks on a different row are skipped as accidental double-click targets;
+/// Shift+click and Ctrl+click must always adjust selection even inside the double-click window.
+fn skip_mismatched_second_click(plain: bool, second: bool, double: bool) -> bool {
+    plain && second && !double
+}
+
 #[cfg(test)]
 mod marquee_tests {
     use super::{marquee_reach, marquee_scroll_speed};
@@ -12555,5 +12600,22 @@ mod heatmap_tests {
         assert_eq!(heat_fill(0, now, false), None);
         // a date in the future (a clock that was ahead) counts as just now
         assert_eq!(heat_fill(now + 3_600_000, now, true).map(|c| c.h), heat_fill(now, now, true).map(|c| c.h));
+    }
+}
+
+#[cfg(test)]
+mod row_click_selection_tests {
+    use super::{is_second_click, skip_mismatched_second_click};
+
+    #[test]
+    fn fast_shift_or_ctrl_click_on_another_row_is_not_skipped() {
+        let second = is_second_click(2);
+        assert!(second);
+        // Rapid Ctrl+click / Shift+click on row B after clicking row A -> double == false, plain == false
+        assert!(!skip_mismatched_second_click(false, second, false));
+        // Rapid plain second click on a different row -> still skipped
+        assert!(skip_mismatched_second_click(true, second, false));
+        // Real plain double click on the same row -> handled as double click, not skipped
+        assert!(!skip_mismatched_second_click(true, second, true));
     }
 }

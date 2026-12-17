@@ -20,18 +20,20 @@
 //!
 //! COMPILED, UNIT-TESTED FOR WHAT IS PURE, NEVER RUN against a real window in this increment: the live test is the lead's.
 
+use std::ffi::c_void;
 use std::sync::Mutex;
 
 use rf_core::desktop::geom::Rect;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
-    DWMNCRP_DISABLED, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_EXCLUDED_FROM_PEEK, DWMWA_NCRENDERING_POLICY, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
-    DwmSetWindowAttribute,
+    DWMNCRP_DISABLED, DWMWA_BORDER_COLOR, DWMWA_CLOAKED, DWMWA_COLOR_NONE, DWMWA_EXCLUDED_FROM_PEEK, DWMWA_NCRENDERING_POLICY, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
+    DwmGetWindowAttribute, DwmSetWindowAttribute,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallWindowProcW, DefWindowProcW, GCL_STYLE, HTCLIENT, SetCursor, WM_SETCURSOR, GWL_EXSTYLE, GWL_STYLE, GWLP_WNDPROC, GetClassLongPtrW, GetWindowLongPtrW, HWND_TOPMOST, SET_WINDOW_POS_FLAGS, SWP_FRAMECHANGED,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetClassLongPtrW, SetWindowLongPtrW, SetWindowPos, WINDOWPOS, WM_MOUSEACTIVATE,
-    WM_NCDESTROY, WM_WINDOWPOSCHANGING, WNDPROC, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+    CallWindowProcW, DefWindowProcW, GCL_STYLE, GW_HWNDPREV, GWL_EXSTYLE, GWL_STYLE, GWLP_WNDPROC, GetClassLongPtrW, GetWindow, GetWindowLongPtrW, GetWindowRect, HTCAPTION, HTCLIENT,
+    HWND_TOPMOST, IsIconic, IsWindowVisible, LWA_ALPHA, SET_WINDOW_POS_FLAGS, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
+    SendMessageW, SetClassLongPtrW, SetCursor, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, WINDOWPOS, WM_MOUSEACTIVATE, WM_NCDESTROY, WM_NCLBUTTONDOWN, WM_SETCURSOR, WM_WINDOWPOSCHANGING, WNDPROC, WS_CLIPCHILDREN,
+    WS_CLIPSIBLINGS, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 /// `CS_DROPSHADOW`: the window class asks for a shadow around its windows (the toolkit's class may).
@@ -268,6 +270,107 @@ pub fn place_small(hwnd: isize, r: Rect) -> bool {
     unsafe { SetWindowPos(hwnd_of(hwnd), Some(HWND_TOPMOST), r.left, r.top, r.width().max(1), r.height().max(1), SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW).is_ok() }
 }
 
+/// True when a visible, non-cloaked window of another process sits above `hwnd` in the Z-order (e.g. Always-on-Top Task Manager).
+pub fn is_covered_by_foreign(hwnd: isize) -> bool {
+    if hwnd == 0 || !is_ours(hwnd) {
+        return false;
+    }
+    let mut cur = hwnd_of(hwnd);
+    for _ in 0..256 {
+        let Ok(prev) = (unsafe { GetWindow(cur, GW_HWNDPREV) }) else {
+            break;
+        };
+        if prev.0.is_null() {
+            break;
+        }
+        cur = prev;
+        let key = prev.0 as isize;
+        if is_ours(key) {
+            continue;
+        }
+        if !unsafe { IsWindowVisible(prev) }.as_bool() || unsafe { IsIconic(prev) }.as_bool() {
+            continue;
+        }
+        let mut cloaked = 0u32;
+        let _ = unsafe { DwmGetWindowAttribute(prev, DWMWA_CLOAKED, &mut cloaked as *mut u32 as *mut c_void, size_of::<u32>() as u32) };
+        if cloaked != 0 {
+            continue;
+        }
+        let mut r = RECT::default();
+        if unsafe { GetWindowRect(prev, &mut r) }.is_ok() && r.right > r.left && r.bottom > r.top {
+            return true;
+        }
+    }
+    false
+}
+
+/// Re-asserts `HWND_TOPMOST` on the snip overlays and toolbar only when a foreign window climbed above them.
+pub fn raise_above_topmost(overlays: &[isize], toolbar: Option<isize>) {
+    let covered = toolbar.is_some_and(is_covered_by_foreign) || overlays.iter().copied().any(is_covered_by_foreign);
+    if !covered {
+        return;
+    }
+    let flags = SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOOWNERZORDER;
+    for &h in overlays {
+        if is_ours(h) {
+            let _ = unsafe { SetWindowPos(hwnd_of(h), Some(HWND_TOPMOST), 0, 0, 0, 0, flags) };
+        }
+    }
+    if let Some(t) = toolbar.filter(|&h| is_ours(h)) {
+        let _ = unsafe { SetWindowPos(hwnd_of(t), Some(HWND_TOPMOST), 0, 0, 0, 0, flags) };
+    }
+}
+
+/// Configures a pinned floating screenshot window as an interactive topmost tool window
+/// (accepts mouse drag/wheel/Escape without showing in the taskbar or Alt+Tab).
+pub fn prepare_pinned(hwnd: isize) -> bool {
+    if !is_ours(hwnd) {
+        return false;
+    }
+    let h = hwnd_of(hwnd);
+    unsafe {
+        let ex = GetWindowLongPtrW(h, GWL_EXSTYLE) as u32;
+        let next = (ex | WS_EX_TOOLWINDOW.0 | WS_EX_TOPMOST.0) & !(WS_EX_APPWINDOW.0 | WS_EX_NOACTIVATE.0);
+        SetWindowLongPtrW(h, GWL_EXSTYLE, next as isize);
+        SetWindowPos(h, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW).is_ok()
+    }
+}
+
+/// Sets the whole-window opacity (`255` = fully opaque) of a process-owned floating window via `WS_EX_LAYERED`.
+pub fn set_window_opacity(hwnd: isize, alpha: u8) -> bool {
+    if !is_ours(hwnd) {
+        return false;
+    }
+    let h = hwnd_of(hwnd);
+    unsafe {
+        let ex = GetWindowLongPtrW(h, GWL_EXSTYLE) as u32;
+        if alpha == 255 {
+            if ex & WS_EX_LAYERED.0 != 0 {
+                let _ = SetLayeredWindowAttributes(h, COLORREF(0), 255, LWA_ALPHA);
+                SetWindowLongPtrW(h, GWL_EXSTYLE, (ex & !WS_EX_LAYERED.0) as isize);
+                let _ = SetWindowPos(h, None, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+            return true;
+        }
+        if ex & WS_EX_LAYERED.0 == 0 {
+            SetWindowLongPtrW(h, GWL_EXSTYLE, (ex | WS_EX_LAYERED.0) as isize);
+        }
+        SetLayeredWindowAttributes(h, COLORREF(0), alpha, LWA_ALPHA).is_ok()
+    }
+}
+
+/// Begins an OS window move drag from anywhere in a frameless process-owned window.
+pub fn drag_window(hwnd: isize) {
+    use windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture;
+    if !is_ours(hwnd) {
+        return;
+    }
+    unsafe {
+        let _ = ReleaseCapture();
+        let _ = SendMessageW(hwnd_of(hwnd), WM_NCLBUTTONDOWN, Some(WPARAM(HTCAPTION as usize)), Some(LPARAM(0)));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -327,5 +430,11 @@ mod tests {
             assert!(!prepare_small(h));
         }
         assert!(!is_ours(0));
+    }
+
+    #[test]
+    fn foreign_cover_check_and_raise_handle_empty_and_zero() {
+        assert!(!is_covered_by_foreign(0));
+        raise_above_topmost(&[], None);
     }
 }

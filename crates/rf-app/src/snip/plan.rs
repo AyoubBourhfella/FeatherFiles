@@ -10,13 +10,13 @@ use rf_win::snip::clip::Written;
 use rf_win::snip::geom::Monitor;
 
 /// The toolbar's size, logical px.
-pub const TOOLBAR_W: f32 = 404.0;
+pub const TOOLBAR_W: f32 = 512.0;
 pub const TOOLBAR_H: f32 = 52.0;
 /// The gap between the top of the monitor and the toolbar, logical px.
 pub const TOOLBAR_TOP: f32 = 20.0;
 
-/// The notice's size, logical px (wide enough for Metni kopyala and Kaydet beside the words).
-pub const NOTICE_W: f32 = 440.0;
+/// The notice's size, logical px (wide enough for Metni kopyala, Kaydet, Düzenle, Sabitle beside the words).
+pub const NOTICE_W: f32 = 560.0;
 pub const NOTICE_H: f32 = 60.0;
 /// The gap between the bottom of the work area and the notice, logical px (clear of the dock's islands, which sit at the bottom).
 pub const NOTICE_BOTTOM: f32 = 96.0;
@@ -287,14 +287,14 @@ mod tests {
     #[test]
     fn the_toolbar_is_centred_at_the_top_in_device_pixels() {
         let r = toolbar_rect(&mon(0, 0, 1920, 1080, 1.0));
-        assert_eq!((r.width(), r.height()), (404, 52));
-        assert_eq!(r.left, (1920 - 404) / 2);
+        assert_eq!((r.width(), r.height()), (512, 52));
+        assert_eq!(r.left, (1920 - 512) / 2);
         assert_eq!(r.top, 20);
         // 150 %: everything is 1.5 times larger in device pixels, and the gap too
         let r = toolbar_rect(&mon(-2560, -400, 0, 1040, 1.5));
-        assert_eq!((r.width(), r.height()), (606, 78));
+        assert_eq!((r.width(), r.height()), (768, 78));
         assert_eq!(r.top, -400 + 30);
-        assert_eq!(r.left, -2560 + (2560 - 606) / 2);
+        assert_eq!(r.left, -2560 + (2560 - 768) / 2);
         assert!(r.right <= 0 && r.left >= -2560, "inside its own monitor, which has a negative origin");
     }
 
@@ -303,9 +303,9 @@ mod tests {
         let m = mon(0, 0, 1920, 1080, 1.0);
         let work = Rect::new(0, 0, 1920, 1040);
         let r = notice_rect(&m, &work);
-        assert_eq!((r.width(), r.height()), (440, 60));
+        assert_eq!((r.width(), r.height()), (560, 60));
         assert_eq!(r.bottom, 1040 - 96);
-        assert_eq!(r.left, (1920 - 440) / 2);
+        assert_eq!(r.left, (1920 - 560) / 2);
         // no work area known: the monitor stands in for it
         assert_eq!(notice_rect(&m, &Rect::default()).bottom, 1080 - 96);
         // a work area that is not on this monitor at all is not believed
@@ -318,7 +318,7 @@ mod tests {
     #[test]
     fn a_nonsense_scale_is_one() {
         let r = toolbar_rect(&mon(0, 0, 1000, 500, 0.0));
-        assert_eq!(r.width(), 404);
+        assert_eq!(r.width(), 512);
     }
 
     #[test]

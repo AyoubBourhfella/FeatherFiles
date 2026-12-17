@@ -1021,6 +1021,14 @@ pub struct Settings {
     pub ultra_resource_mode: bool,
     /// Automatically activates Ultra resource mode while a fullscreen game or app is running.
     pub game_mode_auto: bool,
+    /// Manual Game Mode override (forces Ultra mode + pauses background work regardless of foreground window).
+    pub game_mode_manual: bool,
+    /// Comma/semicolon-separated `.exe` names that always trigger Game Mode even when windowed.
+    pub game_mode_apps: String,
+    /// Comma/semicolon-separated `.exe` names that never trigger Auto Game Mode even when fullscreen.
+    pub game_mode_ignored_apps: String,
+    /// Automatically enables Low resource mode while running on battery (off AC power).
+    pub battery_low_resource: bool,
     /// A notification when a long operation finishes while rustyfiles is not in front.
     pub notify_long_ops: bool,
     /// A sound when a copy, move or other long operation ends (off; discussion 929, "like in TeraCopy"): Windows' own sounds.
@@ -1610,6 +1618,10 @@ pub struct Settings {
     /// the text caret, or the pointer when the window has no caret to find, as on a Mac (off; `dock/lang_hint.rs`). The dock shows it:
     /// nothing runs while the dock is off.
     pub dock_language_hint: bool,
+    /// Show live CPU and RAM usage on the dock's right island (off by default; hidden and paused whenever any app is fullscreen or Game Mode is active).
+    pub dock_show_resources: bool,
+    /// Show live download and upload speed on the dock's right island (off by default; hidden and paused whenever any app is fullscreen or Game Mode is active).
+    pub dock_show_net_speed: bool,
     /// The left and the right island are as tall as the middle one (off: they are lower, as they always were). While the dock is thin
     /// under a maximised window all three are the thin height either way.
     pub dock_side_tall: bool,
@@ -1796,6 +1808,14 @@ pub struct Settings {
     /// Every screen snip is also saved to Pictures\Screenshots without asking (off: it is only copied to the clipboard, and the
     /// notice's Kaydet button saves it by hand). See `snip/`.
     pub snip_autosave: bool,
+    /// Also register `PrintScreen` as a global screen snip shortcut (off by default).
+    pub snip_printscreen: bool,
+    /// Optional custom global shortcut for screen snip (e.g. `"ctrl-alt-s"`, empty by default).
+    pub snip_hotkey: String,
+    /// Output format used when saving screen snips (`png`, `jpeg`, `webp`; PNG by default).
+    pub snip_format: SnipFormat,
+    /// Optional custom folder path where screen snips are saved (empty uses Pictures\Screenshots).
+    pub snip_save_dir: String,
     /// Set once a build with the one switch has read the file (`dock/parts.rs`, FILES FROM BEFORE). While the file does not have it and
     /// has the dock on, the parts it does not name are held off (see [`Settings::migrate`]); the first save writes it, together with the
     /// held values, so that the hold survives the marker.
@@ -1962,6 +1982,10 @@ impl Default for Settings {
             low_resource_mode: false,
             ultra_resource_mode: false,
             game_mode_auto: true,
+            game_mode_manual: false,
+            game_mode_apps: String::new(),
+            game_mode_ignored_apps: String::new(),
+            battery_low_resource: false,
             notify_long_ops: true,
             sound_long_ops: false,
             auto_update: true,
@@ -2208,6 +2232,8 @@ impl Default for Settings {
             dock_status_order: Vec::new(),
             dock_status_hidden: Vec::new(),
             dock_language_hint: false,
+            dock_show_resources: false,
+            dock_show_net_speed: false,
             dock_side_tall: false,
             dock_side_same: true,
             dock_side_size: 100,
@@ -2276,6 +2302,10 @@ impl Default for Settings {
             shell_taskbar_fully_hidden: false,
             dock_minimize_flight: false,
             snip_autosave: false,
+            snip_printscreen: false,
+            snip_hotkey: String::new(),
+            snip_format: SnipFormat::Png,
+            snip_save_dir: String::new(),
             dock_one_switch: false,
             parts_unnamed_in_old_file: Vec::new(),
             desktop_icon_this_pc: Default::default(),
@@ -2352,28 +2382,81 @@ static LOW_RESOURCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBo
 static ULTRA_RESOURCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static GAME_MODE_AUTO: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 static GAME_MODE_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static GAME_MODE_MANUAL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static BATTERY_LOW_ENABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static BATTERY_LOW_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static DOCK_ENABLED_FLAG: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static GAME_MODE_LISTS: std::sync::OnceLock<std::sync::RwLock<(Vec<String>, Vec<String>)>> = std::sync::OnceLock::new();
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SnipFormat {
+    #[default]
+    Png,
+    Jpeg,
+    Webp,
+}
+
+impl SnipFormat {
+    pub fn to_win(self) -> rf_win::snip::encode::FileFormat {
+        match self {
+            Self::Png => rf_win::snip::encode::FileFormat::Png,
+            Self::Jpeg => rf_win::snip::encode::FileFormat::Jpeg,
+            Self::Webp => rf_win::snip::encode::FileFormat::Webp,
+        }
+    }
+}
+
+fn game_mode_lists_lock() -> &'static std::sync::RwLock<(Vec<String>, Vec<String>)> {
+    GAME_MODE_LISTS.get_or_init(|| std::sync::RwLock::new((Vec::new(), Vec::new())))
+}
+
+pub fn game_mode_lists() -> (Vec<String>, Vec<String>) {
+    game_mode_lists_lock().read().map(|g| g.clone()).unwrap_or_default()
+}
 
 pub fn low_resource_mode() -> bool {
     LOW_RESOURCE.load(Ordering::Relaxed)
         || ULTRA_RESOURCE.load(Ordering::Relaxed)
-        || GAME_MODE_ACTIVE.load(Ordering::Relaxed)
+        || game_mode_active()
+        || BATTERY_LOW_ACTIVE.load(Ordering::Relaxed)
 }
 
 pub fn ultra_resource_mode() -> bool {
-    ULTRA_RESOURCE.load(Ordering::Relaxed) || GAME_MODE_ACTIVE.load(Ordering::Relaxed)
+    ULTRA_RESOURCE.load(Ordering::Relaxed) || game_mode_active()
 }
 
 pub fn game_mode_auto() -> bool {
     GAME_MODE_AUTO.load(Ordering::Relaxed)
 }
 
+pub fn game_mode_manual() -> bool {
+    GAME_MODE_MANUAL.load(Ordering::Relaxed)
+}
+
 pub fn game_mode_active() -> bool {
-    GAME_MODE_ACTIVE.load(Ordering::Relaxed)
+    GAME_MODE_ACTIVE.load(Ordering::Relaxed) || GAME_MODE_MANUAL.load(Ordering::Relaxed)
 }
 
 /// Updates the active fullscreen Game Mode flag and returns its previous value.
 pub fn set_game_mode_active(on: bool) -> bool {
     GAME_MODE_ACTIVE.swap(on, Ordering::Relaxed)
+}
+
+pub fn battery_low_enabled() -> bool {
+    BATTERY_LOW_ENABLED.load(Ordering::Relaxed)
+}
+
+pub fn battery_low_active() -> bool {
+    BATTERY_LOW_ACTIVE.load(Ordering::Relaxed)
+}
+
+pub fn dock_enabled() -> bool {
+    DOCK_ENABLED_FLAG.load(Ordering::Relaxed)
+}
+
+pub fn set_battery_low_active(on: bool) -> bool {
+    BATTERY_LOW_ACTIVE.swap(on, Ordering::Relaxed)
 }
 
 /// [`Settings::dock_hypertask`], read by the Dock's actions (where there is no `App`).
@@ -2902,6 +2985,19 @@ impl Settings {
         LOW_RESOURCE.store(self.low_resource_mode, Ordering::Relaxed);
         ULTRA_RESOURCE.store(self.ultra_resource_mode, Ordering::Relaxed);
         GAME_MODE_AUTO.store(self.game_mode_auto, Ordering::Relaxed);
+        GAME_MODE_MANUAL.store(self.game_mode_manual, Ordering::Relaxed);
+        BATTERY_LOW_ENABLED.store(self.battery_low_resource, Ordering::Relaxed);
+        DOCK_ENABLED_FLAG.store(self.dock_enabled, Ordering::Relaxed);
+        if !self.battery_low_resource {
+            BATTERY_LOW_ACTIVE.store(false, Ordering::Relaxed);
+        }
+        if let Ok(mut g) = game_mode_lists_lock().write() {
+            *g = (
+                rf_win::dock::fullscreen::parse_ignored(&self.game_mode_apps),
+                rf_win::dock::fullscreen::parse_ignored(&self.game_mode_ignored_apps),
+            );
+        }
+        crate::background::refresh_tray_labels(self);
         BACKDROP_KIND.store(match self.backdrop { BackdropPref::Mica => 0, BackdropPref::MicaAlt => 1, BackdropPref::Acrylic => 2, BackdropPref::Solid => 3, BackdropPref::Glass => 4 }, Ordering::Relaxed);
         HOME_RECENT_OWN_MENU.store(self.menu.home_recent_own_menu, Ordering::Relaxed);
         WINDOWS_PLACEHOLDER_ICONS.store(self.windows_placeholder_icons.as_u8(), Ordering::Relaxed);
@@ -3889,6 +3985,20 @@ dock_own_notifications = 3
 ").unwrap().dock_language_hint, "a wrong value: off");
     }
 
+    /// Dock resource usage and internet speed readouts are opt-in: off by default and for older settings files.
+    #[test]
+    fn dock_sysmon_settings_are_off_unless_asked_for() {
+        let def = Settings::default();
+        assert!(!def.dock_show_resources && !def.dock_show_net_speed);
+        let old = Settings::parse_lenient("theme = \"dark\"\n").unwrap();
+        assert!(!old.dock_show_resources && !old.dock_show_net_speed);
+        let on = Settings { dock_show_resources: true, dock_show_net_speed: true, ..Default::default() };
+        let back = Settings::parse_lenient(&toml::to_string_pretty(&on).unwrap()).unwrap();
+        assert!(back.dock_show_resources && back.dock_show_net_speed);
+        let wrong = Settings::parse_lenient("dock_show_resources = \"yes\"\ndock_show_net_speed = 1\n").unwrap();
+        assert!(!wrong.dock_show_resources && !wrong.dock_show_net_speed);
+    }
+
     /// The weather from the PC's position is a mode nobody gets without asking: off by default, off for a file from before it, and a
     /// wrong value costs nothing.
     #[test]
@@ -4126,5 +4236,40 @@ dock_own_notifications = 3
         assert!(super::low_resource_mode());
         assert!(super::ultra_resource_mode());
         super::set_game_mode_active(prev);
+
+        // New defaults are all off / empty / PNG
+        assert!(!def.snip_printscreen);
+        assert!(def.snip_hotkey.is_empty());
+        assert_eq!(def.snip_format, super::SnipFormat::Png);
+        assert!(def.snip_save_dir.is_empty());
+        assert!(!def.game_mode_manual);
+        assert!(def.game_mode_apps.is_empty());
+        assert!(def.game_mode_ignored_apps.is_empty());
+        assert!(!def.battery_low_resource);
+
+        let prev_bat = super::set_battery_low_active(true);
+        assert!(super::low_resource_mode());
+        super::set_battery_low_active(prev_bat);
+
+        let s2 = Settings {
+            snip_printscreen: true,
+            snip_hotkey: "ctrl-alt-s".into(),
+            snip_format: super::SnipFormat::Webp,
+            snip_save_dir: "D:\\Snips".into(),
+            game_mode_manual: true,
+            game_mode_apps: "game.exe".into(),
+            game_mode_ignored_apps: "chrome.exe".into(),
+            battery_low_resource: true,
+            ..Default::default()
+        };
+        let s2_back = Settings::parse_lenient(&toml::to_string_pretty(&s2).unwrap()).unwrap();
+        assert!(s2_back.snip_printscreen);
+        assert_eq!(s2_back.snip_hotkey, "ctrl-alt-s");
+        assert_eq!(s2_back.snip_format, super::SnipFormat::Webp);
+        assert_eq!(s2_back.snip_save_dir, "D:\\Snips");
+        assert!(s2_back.game_mode_manual);
+        assert_eq!(s2_back.game_mode_apps, "game.exe");
+        assert_eq!(s2_back.game_mode_ignored_apps, "chrome.exe");
+        assert!(s2_back.battery_low_resource);
     }
 }

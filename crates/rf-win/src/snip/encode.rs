@@ -11,8 +11,29 @@
 
 use std::io::Cursor;
 
+use image::codecs::jpeg::JpegEncoder;
 use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+use image::codecs::webp::WebPEncoder;
 use image::{ExtendedColorType, ImageEncoder};
+
+/// Output file format for saved snips.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FileFormat {
+    #[default]
+    Png,
+    Jpeg,
+    Webp,
+}
+
+impl FileFormat {
+    pub fn ext(self) -> &'static str {
+        match self {
+            Self::Png => "png",
+            Self::Jpeg => "jpg",
+            Self::Webp => "webp",
+        }
+    }
+}
 
 use super::frame::Frame;
 
@@ -110,16 +131,69 @@ pub fn png(f: &Frame) -> Vec<u8> {
     if !f.is_consistent() {
         return Vec::new();
     }
-    let mut rgb = Vec::with_capacity(f.bgra.len() / 4 * 3);
-    for px in f.bgra.as_chunks::<4>().0 {
-        rgb.extend_from_slice(&[px[2], px[1], px[0]]);
-    }
+    let rgb = to_rgb(f);
     let mut out = Cursor::new(Vec::with_capacity(rgb.len() / 3));
     let enc = PngEncoder::new_with_quality(&mut out, CompressionType::Fast, FilterType::Sub);
     if enc.write_image(&rgb, f.width, f.height, ExtendedColorType::Rgb8).is_err() {
         return Vec::new();
     }
     out.into_inner()
+}
+
+fn to_rgb(f: &Frame) -> Vec<u8> {
+    let mut rgb = Vec::with_capacity(f.bgra.len() / 4 * 3);
+    for px in f.bgra.as_chunks::<4>().0 {
+        rgb.extend_from_slice(&[px[2], px[1], px[0]]);
+    }
+    rgb
+}
+
+/// Encodes `f` as JPEG (RGB, `quality` clamped to `1..=100`). Empty for an inconsistent frame.
+pub fn jpeg(f: &Frame, quality: u8) -> Vec<u8> {
+    if !f.is_consistent() {
+        return Vec::new();
+    }
+    let rgb = to_rgb(f);
+    let mut out = Vec::with_capacity(rgb.len() / 6);
+    let enc = JpegEncoder::new_with_quality(&mut out, quality.clamp(1, 100));
+    if enc.write_image(&rgb, f.width, f.height, ExtendedColorType::Rgb8).is_err() {
+        return Vec::new();
+    }
+    out
+}
+
+/// Encodes `f` as lossless WebP (RGB). Empty for an inconsistent frame.
+pub fn webp(f: &Frame) -> Vec<u8> {
+    if !f.is_consistent() {
+        return Vec::new();
+    }
+    let rgb = to_rgb(f);
+    let mut out = Vec::with_capacity(rgb.len() / 4);
+    let enc = WebPEncoder::new_lossless(&mut out);
+    if enc.write_image(&rgb, f.width, f.height, ExtendedColorType::Rgb8).is_err() {
+        return Vec::new();
+    }
+    out
+}
+
+/// Encodes `f` into the chosen [`FileFormat`].
+pub fn encode_file(f: &Frame, fmt: FileFormat) -> Vec<u8> {
+    match fmt {
+        FileFormat::Png => png(f),
+        FileFormat::Jpeg => jpeg(f, 92),
+        FileFormat::Webp => webp(f),
+    }
+}
+
+/// Decodes encoded image bytes (PNG) back into a BGRA `Frame` for lazy transcoding, pinning, or annotation.
+pub fn decode_png(bytes: &[u8]) -> Option<Frame> {
+    let img = image::load_from_memory_with_format(bytes, image::ImageFormat::Png).ok()?.to_rgba8();
+    let (width, height) = (img.width(), img.height());
+    let mut bgra = img.into_raw();
+    for px in bgra.as_chunks_mut::<4>().0 {
+        px.swap(0, 2);
+    }
+    Some(Frame { width, height, bgra })
 }
 
 /// The three formats of one snip.
@@ -304,5 +378,26 @@ mod tests {
         assert_eq!(formats.dib.len(), 40 + 1920 * 3 * 1080);
         assert_eq!(formats.dibv5.len(), 124 + 1920 * 4 * 1080);
         assert!(took.as_secs() < 30, "{took:?}");
+    }
+
+    #[test]
+    fn jpeg_webp_and_decode_png_round_trip() {
+        let f = sample(24, 16);
+        let png_bytes = encode_file(&f, FileFormat::Png);
+        let jpg_bytes = encode_file(&f, FileFormat::Jpeg);
+        let webp_bytes = encode_file(&f, FileFormat::Webp);
+        assert!(!png_bytes.is_empty());
+        assert_eq!(&jpg_bytes[..2], &[0xFF, 0xD8]);
+        assert_eq!(&webp_bytes[..4], b"RIFF");
+        let jpg_img = image::load_from_memory_with_format(&jpg_bytes, image::ImageFormat::Jpeg).unwrap();
+        assert_eq!((jpg_img.width(), jpg_img.height()), (24, 16));
+        let webp_img = image::load_from_memory_with_format(&webp_bytes, image::ImageFormat::WebP).unwrap().to_rgb8();
+        assert_eq!((webp_img.width(), webp_img.height()), (24, 16));
+        assert_eq!(webp_img.get_pixel(5, 7).0, rgb_of(&f, 5, 7));
+
+        let decoded = decode_png(&png_bytes).unwrap();
+        assert_eq!((decoded.width, decoded.height), (24, 16));
+        assert_eq!(decoded.pixel(5, 7), f.pixel(5, 7));
+        assert!(jpeg(&Frame { width: 0, height: 0, bgra: Vec::new() }, 90).is_empty());
     }
 }

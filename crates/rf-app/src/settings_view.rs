@@ -3526,11 +3526,90 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         },
         cx,
     )));
+    // Built-in color themes with live swatch previews
+    let cur_theme = s.theme_folder.clone();
+    let default_selected = cur_theme.is_empty();
+    let mut theme_cards = div().px_3().pb_3().flex().flex_wrap().gap_2();
+    theme_cards = theme_cards.child(
+        h_flex()
+            .id("app-theme-default")
+            .h(px(34.))
+            .px_2p5()
+            .gap_2()
+            .items_center()
+            .rounded(theme::RADIUS_SM)
+            .border_1()
+            .border_color(if default_selected { p.accent } else { p.border })
+            .bg(if default_selected { p.selection } else { p.hover })
+            .cursor_pointer()
+            .hover(|st| st.bg(p.pressed))
+            .on_click(|_, _, cx| settings::update(cx, |s| s.theme_folder.clear()))
+            .child(div().size(px(14.)).rounded_full().bg(p.window_bg).border_1().border_color(p.border))
+            .child(div().text_xs().font_weight(FontWeight::MEDIUM).text_color(p.text).child(t!("Varsayılan"))),
+    );
+    for (ix, b) in crate::themes::builtins().iter().enumerate() {
+        let active = cur_theme == b.id;
+        let id_str = b.id;
+        let is_dark = b.is_dark;
+        let is_black = b.is_black;
+        let [s0, s1, s2, s3] = b.swatches;
+        theme_cards = theme_cards.child(
+            h_flex()
+                .id(("app-theme", ix))
+                .h(px(34.))
+                .px_2p5()
+                .gap_2()
+                .items_center()
+                .rounded(theme::RADIUS_SM)
+                .border_1()
+                .border_color(if active { p.accent } else { p.border })
+                .bg(if active { p.selection } else { p.hover })
+                .cursor_pointer()
+                .hover(|st| st.bg(p.pressed))
+                .on_click(move |_, _, cx| {
+                    settings::update(cx, |s| {
+                        s.theme_folder = id_str.to_string();
+                        s.theme = if is_black {
+                            ThemePref::Black
+                        } else if is_dark {
+                            ThemePref::Dark
+                        } else {
+                            ThemePref::Light
+                        };
+                    });
+                })
+                .child(
+                    h_flex()
+                        .gap_0p5()
+                        .p_0p5()
+                        .rounded(px(4.))
+                        .bg(rgb(s0))
+                        .border_1()
+                        .border_color(rgb(s1))
+                        .child(div().size(px(8.)).rounded(px(2.)).bg(rgb(s1)))
+                        .child(div().size(px(8.)).rounded(px(2.)).bg(rgb(s2)))
+                        .child(div().size(px(8.)).rounded(px(2.)).bg(rgb(s3))),
+                )
+                .child(div().text_xs().font_weight(FontWeight::MEDIUM).text_color(p.text).child(b.name)),
+        );
+    }
+    v.push((
+        ag(AppearanceGroup::Theme),
+        shell(p)
+            .child(card_body(
+                p,
+                L::Palette,
+                t!("Uygulama teması").into(),
+                Some(t!("Hazır renk temalarından birini seçin; yüzeyler ve vurgu renkleri anında değişir.").into()),
+                None,
+            ))
+            .child(theme_cards)
+            .into_any_element(),
+    ));
     // the theme folder: colours and icons of the user's own (issues 93 and 94)
     let themes = crate::themes::list();
-    let cur_theme = s.theme_folder.clone();
     let none = t!("Yok").to_string();
-    let shown_theme = if cur_theme.is_empty() { none.clone() } else { cur_theme.clone() };
+    let shown_theme = if cur_theme.is_empty() || cur_theme.starts_with('@') { none.clone() } else { cur_theme.clone() };
     v.push((ag(AppearanceGroup::Theme), card(
         p,
         L::Palette,
@@ -5776,7 +5855,74 @@ fn advanced(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         ),
     ]);
     part_at(out.len(), Sub::Performance);
+    let mem = rf_win::memory::process_memory_info().unwrap_or_default();
+    let mode_badge = if settings::game_mode_active() {
+        t!("Oyun modu etkin")
+    } else if settings::battery_low_active() {
+        t!("Pil tasarrufu etkin")
+    } else if s.ultra_resource_mode {
+        t!("Ultra (en düşük kullanım)")
+    } else if s.low_resource_mode {
+        t!("Düşük kaynak")
+    } else {
+        t!("Normal")
+    };
+    let thumb_mb = rf_core::thumbcache::disk_limit_mb(s.thumb_disk_mb);
+    let mem_desc = format!(
+        "RAM: {} · {}: {} · {}: {} MB · {}: {}",
+        rf_core::format::size(mem.working_set_bytes),
+        t!("Özel bellek"),
+        rf_core::format::size(mem.private_bytes),
+        t!("Küçük resim önbelleği"),
+        thumb_mb,
+        t!("Durum"),
+        mode_badge
+    );
+    let gm_apps = s.game_mode_apps.clone();
+    let gm_apps_desc = if gm_apps.trim().is_empty() {
+        t!("Pencereli oyunlarda bile Oyun modunu tetikleyecek .exe adları (virgülle ayırın).").to_string()
+    } else {
+        format!("{}: {}", t!("İzin verilenler"), gm_apps)
+    };
+    let gm_ignored = s.game_mode_ignored_apps.clone();
+    let gm_ignored_desc = if gm_ignored.trim().is_empty() {
+        t!("Tam ekranken Otomatik Oyun modunu tetiklemeyecek .exe adları (virgülle ayırın).").to_string()
+    } else {
+        format!("{}: {}", t!("Yoksayılanlar"), gm_ignored)
+    };
+    let subsys_desc = [
+        ("Dock", settings::dock_enabled()),
+        ("HyperGlass", s.backdrop == BackdropPref::Glass && !settings::low_resource_mode()),
+        (t!("Yönetici yardımcısı"), crate::admin_helper::ON.load(std::sync::atomic::Ordering::Relaxed)),
+        (t!("Oyun modu"), settings::game_mode_active()),
+        (t!("Pil tasarrufu"), settings::battery_low_active()),
+        (t!("İsim dizini"), s.name_index),
+    ]
+    .into_iter()
+    .map(|(name, on)| format!("{name}: {}", if on { t!("Açık") } else { t!("Kapalı") }))
+    .collect::<Vec<_>>()
+    .join(" · ");
+
     out.extend(vec![
+        card(
+            p,
+            L::Gauge,
+            t!("Kaynak kullanımı"),
+            Some(&mem_desc),
+            button("perf-trim-now", p, t!("Belleği şimdi temizle"), |window, cx| {
+                crate::image_cache::trim_shared_caches();
+                crate::thumb_cache::clear_all(cx);
+                let handle = window.window_handle();
+                cx.spawn(async move |cx| {
+                    cx.background_executor().spawn(async { rf_win::memory::trim_working_set() }).await;
+                    cx.background_executor().timer(std::time::Duration::from_millis(120)).await;
+                    let _ = cx.update(|cx| {
+                        let _ = handle.update(cx, |_, window, _| window.refresh());
+                    });
+                })
+                .detach();
+            }),
+        ),
         card(
             p,
             L::Zap,
@@ -5830,6 +5976,81 @@ fn advanced(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
                     settings::set_game_mode_active(false);
                 }
             }),
+        ),
+        card(
+            p,
+            L::Gamepad2,
+            t!("Oyun modu (elle)"),
+            Some(t!("Tam ekran algılamasını beklemeden Oyun modunu hemen açar veya kapatır (tepsi menüsü ve Denetim Merkezi ile eşzamanlı).")),
+            sw("game-mode-manual", p, s.game_mode_manual, |s, v| {
+                s.game_mode_manual = v;
+                if v {
+                    crate::image_cache::trim_shared_caches();
+                    std::thread::spawn(rf_win::memory::trim_working_set);
+                }
+            }),
+        ),
+        card(
+            p,
+            L::ListPlus,
+            t!("Oyun modu uygulama listesi"),
+            Some(&gm_apps_desc),
+            button("game-mode-apps-btn", p, t!("Düzenle…"), |window, cx| {
+                let current = cx.global::<Settings>().game_mode_apps.clone();
+                crate::prompt::show(
+                    t!("Oyun modu uygulama listesi"),
+                    Some(t!("Pencereli çalışsa bile Oyun modunu açacak .exe adlarını virgülle ayırarak yazın (ör. minecraft.exe, valorant.exe).").to_string()),
+                    Some((current, String::new())),
+                    vec![
+                        crate::prompt::Button::new(t!("Kaydet"), crate::prompt::Kind::Primary, |text, _, cx| {
+                            let val = text.unwrap_or_default().trim().to_string();
+                            settings::update(cx, move |st| st.game_mode_apps = val.clone());
+                            Ok(())
+                        }),
+                        crate::prompt::Button::cancel(),
+                    ],
+                    window,
+                    cx,
+                );
+            }),
+        ),
+        card(
+            p,
+            L::ShieldAlert,
+            t!("Oyun modu yoksayılan uygulamalar"),
+            Some(&gm_ignored_desc),
+            button("game-mode-ignored-btn", p, t!("Düzenle…"), |window, cx| {
+                let current = cx.global::<Settings>().game_mode_ignored_apps.clone();
+                crate::prompt::show(
+                    t!("Oyun modu yoksayılan uygulamalar"),
+                    Some(t!("Tam ekran olduğunda Oyun modunu tetiklemeyecek .exe adlarını virgülle ayırarak yazın (ör. chrome.exe, vlc.exe).").to_string()),
+                    Some((current, String::new())),
+                    vec![
+                        crate::prompt::Button::new(t!("Kaydet"), crate::prompt::Kind::Primary, |text, _, cx| {
+                            let val = text.unwrap_or_default().trim().to_string();
+                            settings::update(cx, move |st| st.game_mode_ignored_apps = val.clone());
+                            Ok(())
+                        }),
+                        crate::prompt::Button::cancel(),
+                    ],
+                    window,
+                    cx,
+                );
+            }),
+        ),
+        card(
+            p,
+            L::BatteryCharging,
+            t!("Pildeyken otomatik Düşük Kaynak modu"),
+            Some(t!("Dizüstü bilgisayar güç kablosundan çıkarıldığında Düşük kaynak modunu otomatik açar, fişe takınca geri döner.")),
+            sw("battery-low-res", p, s.battery_low_resource, |s, v| s.battery_low_resource = v),
+        ),
+        card(
+            p,
+            L::Cpu,
+            t!("Etkin alt sistemler"),
+            Some(&subsys_desc),
+            div().text_xs().text_color(p.text_secondary).child(mode_badge).into_any_element(),
         ),
         card(
             p,

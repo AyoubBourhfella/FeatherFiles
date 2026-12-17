@@ -18,12 +18,14 @@
 //! screenshot of every monitor in memory (width x height x 4 bytes each, about 33 MB for a 4K monitor) from the key to the end of the
 //! overlay, and nothing after it.
 
+pub mod annotate;
 pub mod capture;
 pub mod clip;
 pub mod encode;
 pub mod escape;
 pub mod frame;
 pub mod geom;
+pub mod hotkey;
 pub mod model;
 pub mod place;
 pub mod save;

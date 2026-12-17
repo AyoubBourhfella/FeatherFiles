@@ -54,6 +54,7 @@ fn commands() -> Vec<Cmd> {
         cmd!("Ağ sürücüsüne bağlan…", "", L::Network, MapNetworkDrive),
         cmd!("rustyfiles'ı yeniden başlat", "Ctrl+Alt+Shift+R", L::RotateCw, RestartApp),
         cmd!("Oturumu kaydet…", "", L::Save, SaveSession),
+        cmd!("Oturum profilleri…", "", L::Layers, SwitchSession),
         cmd!("Ağ sürücüsü bağlantısını kes…", "", L::Network, DisconnectNetworkDrive),
         cmd!("Geri", "Alt+←", L::ArrowLeft, GoBack),
         cmd!("İleri", "Alt+→", L::ArrowRight, GoForward),
@@ -100,6 +101,7 @@ fn commands() -> Vec<Cmd> {
         cmd!("Panelleri karşılaştır", "Shift+F2", L::GitCompareArrows, ComparePanes),
         cmd!("Panellerin içeriklerini de karşılaştır", "", L::FileDiff, CompareContents),
         cmd!("Farklı olanları seç", "", L::ListChecks, SelectCompareDifferences),
+        cmd!("Klasörleri karşılaştır (alt klasörlerle)…", "", L::GitCompareArrows, CompareFolders),
         cmd!("Bölmeyi yan yana böl", "", L::Columns2, SplitPaneSideBySide),
         cmd!("Bölmeyi üst üste böl", "", L::Rows2, SplitPaneStacked),
         cmd!("Etkin bölmeyi kapat", "Ctrl+Shift+W", L::X, CloseActivePane),
@@ -155,6 +157,19 @@ pub enum PaletteEvent {
     Navigate(PathBuf),
     /// A tab of the tab search: an open one to switch to, or a closed one to open again (`TabEntry::id`).
     Tab { closed: bool, id: usize },
+    /// Open or switch to the named workspace session profile.
+    OpenSession(String),
+    /// Delete a saved workspace session profile by name.
+    DeleteSession(String),
+    /// Save the current window's tabs/panes as a new profile.
+    SaveNewSession,
+}
+
+/// One saved session profile for [`PaletteMode::Sessions`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct SessionEntry {
+    pub name: String,
+    pub detail: String,
 }
 
 /// One tab the tab search lists.
@@ -179,6 +194,8 @@ pub enum PaletteMode {
     Folders,
     /// The window's tabs, open and recently closed (Ctrl+Shift+A).
     Tabs,
+    /// Saved workspace session profiles.
+    Sessions,
 }
 
 /// One row under the typed path's row.
@@ -189,6 +206,9 @@ enum Row {
     Folder(PathBuf),
     /// An index into `tabs`.
     Tab(usize),
+    /// An index into `sessions`.
+    Session(usize),
+    SaveNewSession,
 }
 
 /// How many rows are listed under the typed path's row. The tab search lists every tab and shows this many at a time, the rest
@@ -206,6 +226,7 @@ pub struct CommandPalette {
     cmds: Vec<Cmd>,
     folders: Vec<crate::folder_history::Visit>,
     tabs: Vec<TabEntry>,
+    sessions: Vec<SessionEntry>,
     /// What matches the query, best first (plus an optional path row at the top).
     filtered: Vec<Row>,
     path: Option<PathBuf>,
@@ -215,9 +236,9 @@ pub struct CommandPalette {
     _sub: Subscription,
 }
 
-/// How many of the matching rows a mode lists: every tab, [`VISIBLE`] of anything else.
+/// How many of the matching rows a mode lists: every tab/session, [`VISIBLE`] of anything else.
 fn listed(mode: PaletteMode, matching: usize) -> usize {
-    if mode == PaletteMode::Tabs { matching } else { matching.min(VISIBLE) }
+    if matches!(mode, PaletteMode::Tabs | PaletteMode::Sessions) { matching } else { matching.min(VISIBLE) }
 }
 
 /// How well `label` matches the lowercase query `q`: a substring (earlier is better), else its letters in order (fewer gaps is
@@ -282,18 +303,29 @@ fn filter_tabs(tabs: &[TabEntry], q: &str) -> Vec<Row> {
     by.into_iter().map(|(_, i)| Row::Tab(i)).collect()
 }
 
+fn filter_sessions(sessions: &[SessionEntry], q: &str) -> Vec<Row> {
+    let mut by: Vec<(i32, usize)> = sessions
+        .iter()
+        .enumerate()
+        .filter_map(|(i, s)| Some((tab_score(&s.name, &s.detail, q)?, i)))
+        .collect();
+    by.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    let mut rows: Vec<Row> = by.into_iter().map(|(_, i)| Row::Session(i)).collect();
+    rows.push(Row::SaveNewSession);
+    rows
+}
+
 fn filter(mode: PaletteMode, cmds: &[Cmd], folders: &[crate::folder_history::Visit], query: &str) -> Vec<Row> {
     let q = query.trim().to_lowercase();
-    let cmds = if matches!(mode, PaletteMode::Folders | PaletteMode::Tabs) { &[][..] } else { cmds };
+    let cmds = if matches!(mode, PaletteMode::Folders | PaletteMode::Tabs | PaletteMode::Sessions) { &[][..] } else { cmds };
     let mut by_cmd: Vec<(i32, usize)> = cmds.iter().enumerate().filter_map(|(i, c)| score(c.label, &q).map(|s| (s, i))).collect();
     by_cmd.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
     let by_folder: Vec<(i32, PathBuf)> = match mode {
         PaletteMode::Commands { with_folders: true } if !q.is_empty() => {
             crate::folder_history::rank(folders, &q).into_iter().take(FOLDERS_AMONG_COMMANDS).map(|(s, v)| (s, v.path.clone())).collect()
         }
-        PaletteMode::Commands { .. } => Vec::new(),
+        PaletteMode::Commands { .. } | PaletteMode::Tabs | PaletteMode::Sessions => Vec::new(),
         PaletteMode::Folders => crate::folder_history::rank(folders, &q).into_iter().map(|(s, v)| (s, v.path.clone())).collect(),
-        PaletteMode::Tabs => Vec::new(),
     };
     // both lists are best first: merge them by how well they match
     let mut out = Vec::with_capacity(by_cmd.len() + by_folder.len());
@@ -316,11 +348,20 @@ fn filter(mode: PaletteMode, cmds: &[Cmd], folders: &[crate::folder_history::Vis
 
 impl CommandPalette {
     /// `folders`: the remembered folders, most recent first (`folder_history::snapshot`); unused when the mode lists none.
-    pub fn new(mode: PaletteMode, folders: Vec<crate::folder_history::Visit>, tabs: Vec<TabEntry>, terminal: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        mode: PaletteMode,
+        folders: Vec<crate::folder_history::Visit>,
+        tabs: Vec<TabEntry>,
+        sessions: Vec<SessionEntry>,
+        terminal: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let hint = match mode {
             PaletteMode::Commands { .. } => crate::t!("Komut ara veya yol yaz…"),
             PaletteMode::Folders => crate::t!("Geçmiş klasörlerde ara…"),
             PaletteMode::Tabs => crate::t!("Sekmelerde ara…"),
+            PaletteMode::Sessions => crate::t!("Oturum profillerinde ara…"),
         };
         let input = cx.new(|cx| InputState::new(window, cx).placeholder(hint));
         let sub = cx.subscribe_in(&input, window, |this, _, ev: &InputEvent, _, cx| match ev {
@@ -329,17 +370,21 @@ impl CommandPalette {
             _ => {}
         });
         input.update(cx, |s, cx| s.focus(window, cx));
-        let cmds = if matches!(mode, PaletteMode::Folders | PaletteMode::Tabs) { Vec::new() } else { offered(commands(), terminal) };
-        let mut this = Self { input, mode, cmds, folders, tabs, filtered: Vec::new(), path: None, selected: 0, scroll: ScrollHandle::new(), _sub: sub };
+        let cmds = if matches!(mode, PaletteMode::Folders | PaletteMode::Tabs | PaletteMode::Sessions) { Vec::new() } else { offered(commands(), terminal) };
+        let mut this = Self { input, mode, cmds, folders, tabs, sessions, filtered: Vec::new(), path: None, selected: 0, scroll: ScrollHandle::new(), _sub: sub };
         this.refilter(cx);
         this
     }
 
     fn refilter(&mut self, cx: &mut Context<Self>) {
         let raw = self.input.read(cx).value().to_string();
-        // (the tab search takes no typed path)
-        self.path = as_path(&raw).filter(|_| self.mode != PaletteMode::Tabs).map(|_| PathBuf::from(raw.trim().trim_matches('"')));
-        self.filtered = if self.mode == PaletteMode::Tabs { filter_tabs(&self.tabs, &raw.trim().to_lowercase()) } else { filter(self.mode, &self.cmds, &self.folders, &raw) };
+        // (the tab and session searches take no typed path)
+        self.path = as_path(&raw).filter(|_| !matches!(self.mode, PaletteMode::Tabs | PaletteMode::Sessions)).map(|_| PathBuf::from(raw.trim().trim_matches('"')));
+        self.filtered = match self.mode {
+            PaletteMode::Tabs => filter_tabs(&self.tabs, &raw.trim().to_lowercase()),
+            PaletteMode::Sessions => filter_sessions(&self.sessions, &raw.trim().to_lowercase()),
+            _ => filter(self.mode, &self.cmds, &self.folders, &raw),
+        };
         self.selected = 0;
         self.scroll.set_offset(point(px(0.), px(0.)));
         cx.notify();
@@ -366,8 +411,49 @@ impl CommandPalette {
                 let t = &self.tabs[*ti];
                 cx.emit(PaletteEvent::Tab { closed: t.closed, id: t.id })
             }
+            Some(Row::Session(si)) => cx.emit(PaletteEvent::OpenSession(self.sessions[*si].name.clone())),
+            Some(Row::SaveNewSession) => cx.emit(PaletteEvent::SaveNewSession),
             None => {}
         }
+    }
+
+    fn session_row(&self, ix: usize, name: String, detail: String, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        let sel = ix == self.selected;
+        let del_name = name.clone();
+        h_flex()
+            .id(("pal", ix))
+            .h(px(ROW_H))
+            .flex_shrink_0()
+            .px_3()
+            .gap_2()
+            .items_center()
+            .rounded(theme::RADIUS_SM)
+            .text_sm()
+            .when(sel, |d| d.bg(p.selection))
+            .when(!sel, |d| d.hover(|s| s.bg(p.hover)))
+            .child(Icon::new(L::Layers).size(px(16.)).text_color(if sel { p.accent } else { p.text_secondary }))
+            .child(div().flex_1().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().child(name))
+            .child(div().text_xs().text_color(p.text_tertiary).whitespace_nowrap().child(detail))
+            .child(
+                div()
+                    .id(("pal-del-sess", ix))
+                    .size(px(24.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(theme::RADIUS_SM)
+                    .cursor_pointer()
+                    .hover(|s| s.bg(p.pressed))
+                    .tooltip(|w, cx| gpui_kit::component::tooltip::Tooltip::new(crate::t!("Oturumu sil")).build(w, cx))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |_, _, _, cx| cx.emit(PaletteEvent::DeleteSession(del_name.clone()))))
+                    .child(Icon::new(L::Trash).size(px(13.)).text_color(p.text_secondary)),
+            )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.selected = ix;
+                this.run_selected(cx);
+            }))
+            .into_any_element()
     }
 
     fn row(&self, ix: usize, icon: L, label: String, keys: SharedString, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
@@ -425,24 +511,28 @@ impl Render for CommandPalette {
         let visible: Vec<Row> = self.filtered.iter().take(listed(self.mode, self.filtered.len())).cloned().collect();
         let scrolls = visible.len() > VISIBLE;
         for r in visible {
-            let (icon, label, keys): (L, String, SharedString) = match r {
+            match r {
+                Row::Session(si) => {
+                    let s = &self.sessions[si];
+                    list = list.child(self.session_row(ix, s.name.clone(), s.detail.clone(), &p, cx));
+                }
+                Row::SaveNewSession => {
+                    list = list.child(self.row(ix, L::Plus, crate::t!("Mevcut pencereyi profil olarak kaydet…").to_string(), "".into(), &p, cx));
+                }
                 Row::Cmd(ci) => {
                     let c = &self.cmds[ci];
-                    (c.icon, c.label.to_string(), c.keys.into())
+                    list = list.child(self.row(ix, c.icon, c.label.to_string(), c.keys.into(), &p, cx));
                 }
-                Row::Folder(path) => (
-                    L::Folder,
-                    rf_core::history::display_name(&path),
-                    path.to_string_lossy().into_owned().into(),
-                ),
+                Row::Folder(path) => {
+                    list = list.child(self.row(ix, L::Folder, rf_core::history::display_name(&path), path.to_string_lossy().into_owned().into(), &p, cx));
+                }
                 // (a closed tab says so before its place)
                 Row::Tab(ti) => {
                     let t = &self.tabs[ti];
                     let detail = if t.closed { format!("{} · {}", crate::t!("Kapatıldı"), t.detail) } else { t.detail.clone() };
-                    (if t.closed { L::RotateCcw } else { L::PanelTop }, t.label.clone(), detail.into())
+                    list = list.child(self.row(ix, if t.closed { L::RotateCcw } else { L::PanelTop }, t.label.clone(), detail.into(), &p, cx));
                 }
-            };
-            list = list.child(self.row(ix, icon, label, keys, &p, cx));
+            }
             ix += 1;
         }
         // scrim + card
@@ -521,6 +611,7 @@ impl Render for CommandPalette {
                             PaletteMode::Folders if self.folders.is_empty() => crate::t!("Henüz gezilen klasör yok"),
                             PaletteMode::Folders => crate::t!("Eşleşen klasör yok"),
                             PaletteMode::Tabs => crate::t!("Eşleşen sekme yok"),
+                            PaletteMode::Sessions => crate::t!("Kayıtlı oturum profili yok"),
                         };
                         d.child(div().p_3().text_sm().text_color(p.text_secondary).child(none))
                     }),
@@ -612,5 +703,16 @@ mod tests {
         assert!(score("Yeni klasör", "xyz").is_none());
         assert_eq!(as_path(r"C:\Windows"), Some(PathBuf::from(r"C:\Windows")));
         assert!(as_path("yeni").is_none());
+    }
+
+    #[test]
+    fn session_search_filters_and_keeps_save_row() {
+        use super::{SessionEntry, filter_sessions};
+        let list = vec![
+            SessionEntry { name: "Work".into(), detail: "4 tabs".into() },
+            SessionEntry { name: "Gaming".into(), detail: "2 tabs · dual pane".into() },
+        ];
+        assert_eq!(filter_sessions(&list, ""), vec![Row::Session(0), Row::Session(1), Row::SaveNewSession]);
+        assert_eq!(filter_sessions(&list, "gam"), vec![Row::Session(1), Row::SaveNewSession]);
     }
 }

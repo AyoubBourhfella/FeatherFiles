@@ -4,6 +4,7 @@
 //! squarified treemap (folders show their own children inside them, one level deep). A second tab finds duplicate files under the
 //! folder shown (`disk_dupes`, issue 1378).
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -44,11 +45,12 @@ pub enum DiskEvent {
 
 impl EventEmitter<DiskEvent> for DiskUsageView {}
 
-/// The page's two tabs: where the space goes, and the files that are there twice (issue 1378).
+/// The page's tabs: where the space goes, duplicates (issue 1378), and smart cleanup presets.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab {
     Usage,
     Duplicates,
+    Cleanup,
 }
 
 /// One drawn rectangle of the treemap.
@@ -70,11 +72,15 @@ pub struct DiskUsageView {
     tab: Tab,
     dupes: Option<Entity<crate::disk_dupes::DupesView>>,
     _dupes_sub: Option<Subscription>,
+    cleanup_presets: Vec<crate::cleanup_presets::CleanupPreset>,
+    cleanup_stats: Vec<crate::cleanup_presets::PresetStats>,
+    cleanup_loaded: bool,
     cur: u32,
     metric: Metric,
     /// Children of `cur`, biggest first.
     kids: Vec<u32>,
-    selected: Option<u32>,
+    selected: HashSet<u32>,
+    anchor: Option<usize>,
     hover: Option<u32>,
     /// Size of the treemap area, measured while drawing.
     area: Size<Pixels>,
@@ -100,10 +106,14 @@ impl DiskUsageView {
             tab: Tab::Usage,
             dupes: None,
             _dupes_sub: None,
+            cleanup_presets: crate::cleanup_presets::default_presets(),
+            cleanup_stats: Vec::new(),
+            cleanup_loaded: false,
             cur: 0,
             metric: Metric::Logical,
             kids: Vec::new(),
-            selected: None,
+            selected: HashSet::new(),
+            anchor: None,
             hover: None,
             area: size(px(600.), px(400.)),
             cells: None,
@@ -130,7 +140,8 @@ impl DiskUsageView {
         self.progress = (0, 0);
         self.cur = 0;
         self.kids.clear();
-        self.selected = None;
+        self.selected.clear();
+        self.anchor = None;
         self.hover = None;
         self.cells = None;
         self.ahead.clear();
@@ -190,8 +201,185 @@ impl DiskUsageView {
             }));
             self.dupes = Some(view);
         }
+        if tab == Tab::Cleanup && !self.cleanup_loaded {
+            self.scan_cleanup_presets(cx);
+        }
         self.tab = tab;
         cx.notify();
+    }
+
+    fn scan_cleanup_presets(&mut self, cx: &mut Context<Self>) {
+        if self.cleanup_presets.is_empty() {
+            self.cleanup_presets = crate::cleanup_presets::default_presets();
+        }
+        self.cleanup_stats = vec![crate::cleanup_presets::PresetStats { scanning: true, ..Default::default() }; self.cleanup_presets.len()];
+        self.cleanup_loaded = true;
+        for (i, preset) in self.cleanup_presets.iter().enumerate() {
+            let kind = preset.kind.clone();
+            let (tx, rx) = futures::channel::oneshot::channel();
+            std::thread::Builder::new()
+                .name("rf-clean-scan".into())
+                .spawn(move || {
+                    let _ = tx.send(crate::cleanup_presets::scan_preset(&kind));
+                })
+                .ok();
+            cx.spawn(async move |this, cx| {
+                let (bytes, files) = rx.await.unwrap_or((0, 0));
+                let _ = this.update(cx, |v, cx| {
+                    if let Some(st) = v.cleanup_stats.get_mut(i) {
+                        st.bytes = bytes;
+                        st.files = files;
+                        st.scanning = false;
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
+        cx.notify();
+    }
+
+    fn confirm_clean_preset(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(preset) = self.cleanup_presets.get(ix) else { return };
+        let Some(stats) = self.cleanup_stats.get(ix) else { return };
+        if stats.cleaning || stats.scanning {
+            return;
+        }
+        let kind = preset.kind.clone();
+        let title = format!("{}?", preset.title);
+        let msg = format!(
+            "{} ({} {})",
+            format::size(stats.bytes),
+            count(stats.files),
+            t!("öğe temizlenecek; kullanımdaki dosyalar atlanır.")
+        );
+        let me = cx.entity().downgrade();
+        crate::prompt::show(
+            title,
+            Some(msg),
+            None,
+            vec![
+                crate::prompt::Button::new(t!("Temizle"), crate::prompt::Kind::Danger, move |_, _, cx| {
+                    let kind = kind.clone();
+                    let me2 = me.clone();
+                    let _ = me.update(cx, |v, cx| {
+                        if let Some(st) = v.cleanup_stats.get_mut(ix) {
+                            st.cleaning = true;
+                            cx.notify();
+                        }
+                        let (tx, rx) = futures::channel::oneshot::channel();
+                        std::thread::Builder::new()
+                            .name("rf-clean-run".into())
+                            .spawn(move || {
+                                let res = crate::cleanup_presets::clean_preset(&kind);
+                                let after = crate::cleanup_presets::scan_preset(&kind);
+                                let _ = tx.send((res, after));
+                            })
+                            .ok();
+                        cx.spawn(async move |_, cx| {
+                            if let Ok(((freed, _, skipped), (bytes, files))) = rx.await {
+                                let _ = me2.update(cx, |v, cx| {
+                                    v.freed = v.freed.saturating_add(freed);
+                                    if let Some(st) = v.cleanup_stats.get_mut(ix) {
+                                        st.bytes = bytes;
+                                        st.files = files;
+                                        st.cleaning = false;
+                                        st.last_skipped = skipped;
+                                    }
+                                    cx.notify();
+                                });
+                            }
+                        })
+                        .detach();
+                    });
+                    Ok(())
+                }),
+                crate::prompt::Button::cancel(),
+            ],
+            window,
+            cx,
+        );
+    }
+
+    fn render_cleanup(&self, header: AnyElement, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        let mut list = v_flex().id("du-cleanup-list").flex_1().min_h_0().overflow_y_scroll().p_3().gap_2();
+        for (i, preset) in self.cleanup_presets.iter().enumerate() {
+            let st = self.cleanup_stats.get(i).copied().unwrap_or_default();
+            let first_dir = match &preset.kind {
+                crate::cleanup_presets::CleanupKind::DirectoryContents(dirs) => dirs.first().cloned(),
+                crate::cleanup_presets::CleanupKind::RecycleBin => None,
+            };
+            let status_line = if st.scanning {
+                t!("Taranıyor…").to_string()
+            } else if st.cleaning {
+                t!("Temizleniyor…").to_string()
+            } else if st.last_skipped > 0 {
+                format!("{} · {} {} ({} {})", format::size(st.bytes), count(st.files), t!("öğe"), st.last_skipped, t!("atlandı"))
+            } else {
+                format!("{} · {} {}", format::size(st.bytes), count(st.files), t!("öğe"))
+            };
+            list = list.child(
+                h_flex()
+                    .id(("du-clean-card", i))
+                    .p_3()
+                    .gap_3()
+                    .items_center()
+                    .rounded(theme::RADIUS)
+                    .bg(p.hover)
+                    .border_1()
+                    .border_color(p.border)
+                    .child(Icon::new(L::Sparkles).size(px(20.)).text_color(p.accent))
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_0p5()
+                            .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(preset.title))
+                            .child(div().text_xs().text_color(p.text_secondary).child(preset.desc))
+                            .child(div().text_xs().text_color(p.text_tertiary).child(status_line)),
+                    )
+                    .when_some(first_dir, |d, dir| {
+                        d.child(
+                            h_flex()
+                                .id(("du-clean-open", i))
+                                .h(px(30.))
+                                .px_2()
+                                .gap_1()
+                                .items_center()
+                                .rounded(theme::RADIUS_SM)
+                                .bg(p.pressed)
+                                .cursor_pointer()
+                                .text_xs()
+                                .child(Icon::new(L::FolderOpen).size(px(13.)))
+                                .child(t!("Klasörde aç"))
+                                .on_click(cx.listener(move |_, _, _, cx| cx.emit(DiskEvent::OpenInNewTab(dir.clone())))),
+                        )
+                    })
+                    .child(
+                        h_flex()
+                            .id(("du-clean-run", i))
+                            .h(px(30.))
+                            .px_3()
+                            .gap_1()
+                            .items_center()
+                            .rounded(theme::RADIUS_SM)
+                            .bg(p.accent)
+                            .text_color(p.accent_text)
+                            .text_xs()
+                            .when(!st.scanning && !st.cleaning && st.bytes > 0, |d| d.cursor_pointer())
+                            .when(st.scanning || st.cleaning || st.bytes == 0, |d| d.opacity(0.45))
+                            .child(Icon::new(L::Trash).size(px(13.)))
+                            .child(t!("Temizle"))
+                            .on_click(cx.listener(move |this, _, window, cx| this.confirm_clean_preset(i, window, cx))),
+                    ),
+            );
+        }
+        v_flex()
+            .size_full()
+            .track_focus(&self.focus)
+            .child(header)
+            .child(list)
+            .into_any_element()
     }
 
     fn refresh_kids(&mut self) {
@@ -203,7 +391,8 @@ impl DiskUsageView {
         // a folder picked by hand: the way Back came up no longer leads anywhere
         self.ahead.clear();
         self.cur = id;
-        self.selected = None;
+        self.selected.clear();
+        self.anchor = None;
         self.refresh_kids();
         cx.notify();
     }
@@ -212,7 +401,9 @@ impl DiskUsageView {
         if let Some(p) = self.tree.as_ref().and_then(|t| t.parent(self.cur)) {
             let from = self.cur;
             self.go(p, cx);
-            self.selected = Some(from);
+            self.selected.clear();
+            self.selected.insert(from);
+            self.anchor = self.kids.iter().position(|&k| k == from);
         }
     }
 
@@ -249,17 +440,48 @@ impl DiskUsageView {
     }
 
     /// Click on a row or rectangle: folders open, files get selected; a double click on a
-    /// file opens it.
-    fn activate(&mut self, id: u32, clicks: usize, cx: &mut Context<Self>) {
+    /// file opens it. Shift and Ctrl select ranges or toggle items without navigating away.
+    fn click_row(&mut self, idx: Option<usize>, id: u32, clicks: usize, ctrl: bool, shift: bool, cx: &mut Context<Self>) {
+        if ctrl || shift {
+            if let Some(i) = idx {
+                click_select(&mut self.selected, &mut self.anchor, &self.kids, i, id, ctrl, shift);
+            } else if shift {
+                if !ctrl {
+                    self.selected.clear();
+                }
+                self.selected.insert(id);
+            } else if !self.selected.remove(&id) {
+                self.selected.insert(id);
+            }
+            cx.notify();
+            return;
+        }
         let Some(t) = &self.tree else { return };
         if t.is_dir(id) {
             self.go(id, cx);
         } else if clicks >= 2 {
             crate::folder_view::open_in_background(t.path(id), cx);
         } else {
-            self.selected = Some(id);
+            self.selected.clear();
+            self.selected.insert(id);
+            self.anchor = idx.or_else(|| self.kids.iter().position(|&k| k == id));
             cx.notify();
         }
+    }
+
+    fn activate(&mut self, id: u32, clicks: usize, cx: &mut Context<Self>) {
+        let idx = self.kids.iter().position(|&k| k == id);
+        self.click_row(idx, id, clicks, false, false, cx);
+    }
+
+    fn selected_ids(&self) -> Vec<u32> {
+        let mut out: Vec<u32> = self.kids.iter().copied().filter(|id| *id != 0 && self.selected.contains(id)).collect();
+        for &id in &self.selected {
+            if id != 0 && !out.contains(&id) {
+                out.push(id);
+            }
+        }
+        out
     }
 
     fn show_in_folder(&mut self, id: u32, cx: &mut Context<Self>) {
@@ -278,40 +500,62 @@ impl DiskUsageView {
         }
     }
 
-    fn on_deleted(&mut self, id: u32, bytes: u64, cx: &mut Context<Self>) {
+    fn on_deleted_many(&mut self, deleted: &[(u32, u64)], cx: &mut Context<Self>) {
         let Some(tree) = self.tree.as_mut() else { return };
-        if Arc::make_mut(tree).mark_deleted(id) {
-            self.freed = self.freed.saturating_add(bytes);
-            if self.selected == Some(id) {
-                self.selected = None;
+        let tree = Arc::make_mut(tree);
+        let mut changed = false;
+        for &(id, bytes) in deleted {
+            if tree.mark_deleted(id) {
+                self.freed = self.freed.saturating_add(bytes);
+                self.selected.remove(&id);
+                if self.hover == Some(id) {
+                    self.hover = None;
+                }
+                changed = true;
             }
-            if self.hover == Some(id) {
-                self.hover = None;
-            }
+        }
+        if changed {
+            self.anchor = None;
             self.refresh_kids();
             cx.notify();
         }
     }
 
-    fn delete_item(&mut self, id: u32, permanent: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if id == 0 {
+    fn delete_items(&mut self, ids: Vec<u32>, permanent: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(t) = &self.tree else { return };
+        let items: Vec<(u32, PathBuf, u64, String)> = ids
+            .into_iter()
+            .filter(|&id| id != 0)
+            .map(|id| (id, t.path(id), t.weight(id, self.metric), t.name(id).to_string()))
+            .collect();
+        if items.is_empty() {
             return;
         }
-        let Some(t) = &self.tree else { return };
-        let path = t.path(id);
-        let name = t.name(id).to_string();
-        let size = t.weight(id, self.metric);
+        let paths: Vec<PathBuf> = items.iter().map(|(_, p, _, _)| p.clone()).collect();
+        let deleted: Vec<(u32, u64)> = items.iter().map(|(id, _, sz, _)| (*id, *sz)).collect();
+        let total_size: u64 = items.iter().map(|(_, _, sz, _)| *sz).sum();
+        let msg = if items.len() == 1 {
+            let (_, path, size, name) = &items[0];
+            if permanent {
+                format!("{name} ({})\n{}\n{}", format::size(*size), path.display(), t!("Bu işlem geri alınamaz."))
+            } else {
+                format!("{name} ({})\n{}", format::size(*size), path.display())
+            }
+        } else if permanent {
+            format!("{} {} ({})\n{}", items.len(), t!("öğe"), format::size(total_size), t!("Bu işlem geri alınamaz."))
+        } else {
+            format!("{} {} ({})", items.len(), t!("öğe"), format::size(total_size))
+        };
         let me = cx.entity().downgrade();
         if permanent {
-            let msg = format!("{name} ({})\n{}\n{}", format::size(size), path.display(), t!("Bu işlem geri alınamaz."));
             crate::prompt::show(
                 t!("Kalıcı olarak silinsin mi?"),
                 Some(msg),
                 None,
                 vec![
                     crate::prompt::Button::new(t!("Kalıcı olarak sil"), crate::prompt::Kind::Danger, move |_, _, cx| {
-                        crate::status_center::delete(cx, vec![path.clone()], true);
-                        let _ = me.update(cx, |v, cx| v.on_deleted(id, size, cx));
+                        crate::status_center::delete(cx, paths.clone(), true);
+                        let _ = me.update(cx, |v, cx| v.on_deleted_many(&deleted, cx));
                         Ok(())
                     }),
                     crate::prompt::Button::cancel(),
@@ -320,15 +564,14 @@ impl DiskUsageView {
                 cx,
             );
         } else {
-            let msg = format!("{name} ({})\n{}", format::size(size), path.display());
             crate::prompt::show(
                 t!("Geri dönüşüm kutusuna taşınsın mı?"),
                 Some(msg),
                 None,
                 vec![
                     crate::prompt::Button::new(t!("Geri dönüşüm kutusuna taşı"), crate::prompt::Kind::Primary, move |_, _, cx| {
-                        crate::status_center::delete(cx, vec![path.clone()], false);
-                        let _ = me.update(cx, |v, cx| v.on_deleted(id, size, cx));
+                        crate::status_center::delete(cx, paths.clone(), false);
+                        let _ = me.update(cx, |v, cx| v.on_deleted_many(&deleted, cx));
                         Ok(())
                     }),
                     crate::prompt::Button::cancel(),
@@ -342,7 +585,12 @@ impl DiskUsageView {
     fn context_menu(&mut self, id: u32, window: &mut Window, cx: &mut Context<Self>) {
         let Some(t) = &self.tree else { return };
         let is_dir = t.is_dir(id);
-        self.selected = Some(id);
+        if !self.selected.contains(&id) {
+            self.selected.clear();
+            self.selected.insert(id);
+            self.anchor = self.kids.iter().position(|&k| k == id);
+        }
+        let sel_ids = self.selected_ids();
         self.focus.focus(window, cx);
         cx.notify();
         let me = cx.entity().downgrade();
@@ -366,16 +614,18 @@ impl DiskUsageView {
                 let _ = me.update(cx, |v, cx| v.show_in_folder(id, cx));
             }));
         }
-        if id != 0 {
+        let delete_targets = if sel_ids.is_empty() { vec![id] } else { sel_ids };
+        if delete_targets.iter().any(|&i| i != 0) {
             items.push(Item::Separator);
             {
                 let me = me.clone();
+                let targets = delete_targets.clone();
                 items.push(Item::action(t!("Geri dönüşüm kutusuna taşı"), MenuIcon::Lucide(L::Trash), move |window, cx| {
-                    let _ = me.update(cx, |v, cx| v.delete_item(id, false, window, cx));
+                    let _ = me.update(cx, |v, cx| v.delete_items(targets.clone(), false, window, cx));
                 }));
             }
             items.push(Item::action(t!("Kalıcı olarak sil"), MenuIcon::Lucide(L::Trash), move |window, cx| {
-                let _ = me.update(cx, |v, cx| v.delete_item(id, true, window, cx));
+                let _ = me.update(cx, |v, cx| v.delete_items(delete_targets.clone(), true, window, cx));
             }));
         }
         fluent_menu::show(Menu { quick: Vec::new(), items }, window.mouse_position(), window, cx);
@@ -523,7 +773,8 @@ impl Render for DiskUsageView {
             .rounded(theme::RADIUS_SM)
             .bg(p.pressed)
             .child(tab_seg("t-usage", t!("Kullanım"), Tab::Usage))
-            .child(tab_seg("t-dupes", t!("Kopyalar"), Tab::Duplicates));
+            .child(tab_seg("t-dupes", t!("Kopyalar"), Tab::Duplicates))
+            .child(tab_seg("t-cleanup", t!("Temizlik"), Tab::Cleanup));
         let rescan_btn = div()
             .id("du-rescan")
             .size(px(28.))
@@ -534,9 +785,16 @@ impl Render for DiskUsageView {
             .cursor_pointer()
             .hover(|s| s.bg(p.hover))
             .tooltip(|w, cx| gpui_kit::component::tooltip::Tooltip::new(t!("Yeniden tara")).build(w, cx))
-            .on_click(cx.listener(|v, _, _, cx| v.rescan(cx)))
+            .on_click(cx.listener(|v, _, _, cx| {
+                if v.tab == Tab::Cleanup {
+                    v.scan_cleanup_presets(cx);
+                } else {
+                    v.rescan(cx);
+                }
+            }))
             .child(Icon::new(L::RefreshCw).size(px(14.)).text_color(p.text_secondary));
-        let sel_delete = (tab == Tab::Usage).then_some(self.selected.filter(|&id| id != 0)).flatten();
+        let sel_ids = if tab == Tab::Usage { self.selected_ids() } else { Vec::new() };
+        let sel_count = sel_ids.len();
         let mut summary = format!(
             "{} · {}",
             format::size(t.weight(cur, metric)),
@@ -557,7 +815,10 @@ impl Render for DiskUsageView {
             .child(rescan_btn)
             .child(div().flex_1().min_w_0().child(path_row))
             .child(div().text_xs().text_color(p.text_secondary).whitespace_nowrap().child(summary))
-            .when_some(sel_delete, |d, sel_id| {
+            .when(!sel_ids.is_empty(), |d| {
+                let del_ids = sel_ids.clone();
+                let perm_ids = sel_ids.clone();
+                let del_label = if sel_count > 1 { format!("{} ({sel_count})", t!("Sil")) } else { t!("Sil").to_string() };
                 d.child(
                     h_flex()
                         .gap_1()
@@ -573,9 +834,9 @@ impl Render for DiskUsageView {
                                 .cursor_pointer()
                                 .bg(p.hover)
                                 .hover(|s| s.bg(p.pressed))
-                                .on_click(cx.listener(move |v, _, window, cx| v.delete_item(sel_id, false, window, cx)))
+                                .on_click(cx.listener(move |v, _, window, cx| v.delete_items(del_ids.clone(), false, window, cx)))
                                 .child(Icon::new(L::Trash).size(px(12.)).text_color(p.text_secondary))
-                                .child(t!("Sil")),
+                                .child(del_label),
                         )
                         .child(
                             h_flex()
@@ -590,7 +851,7 @@ impl Render for DiskUsageView {
                                 .bg(p.hover)
                                 .text_color(p.danger)
                                 .hover(|s| s.bg(p.pressed))
-                                .on_click(cx.listener(move |v, _, window, cx| v.delete_item(sel_id, true, window, cx)))
+                                .on_click(cx.listener(move |v, _, window, cx| v.delete_items(perm_ids.clone(), true, window, cx)))
                                 .child(Icon::new(L::Trash).size(px(12.)).text_color(p.danger))
                                 .child(t!("Kalıcı olarak sil")),
                         ),
@@ -608,10 +869,26 @@ impl Render for DiskUsageView {
         let on_key = cx.listener(|v, ev: &KeyDownEvent, window, cx| {
             match ev.keystroke.key.as_str() {
                 "delete" if v.tab == Tab::Usage => {
-                    if let Some(id) = v.selected.filter(|&i| i != 0) {
-                        v.delete_item(id, ev.keystroke.modifiers.shift, window, cx);
+                    let ids = v.selected_ids();
+                    if !ids.is_empty() {
+                        v.delete_items(ids, ev.keystroke.modifiers.shift, window, cx);
                         cx.stop_propagation();
                     }
+                }
+                "a" if v.tab == Tab::Usage && (ev.keystroke.modifiers.control || ev.keystroke.modifiers.platform) => {
+                    v.selected.clear();
+                    for &id in &v.kids {
+                        v.selected.insert(id);
+                    }
+                    v.anchor = (!v.kids.is_empty()).then_some(0);
+                    cx.notify();
+                    cx.stop_propagation();
+                }
+                "escape" if v.tab == Tab::Usage && !v.selected.is_empty() => {
+                    v.selected.clear();
+                    v.anchor = None;
+                    cx.notify();
+                    cx.stop_propagation();
                 }
                 "backspace" => {
                     v.up(cx);
@@ -638,6 +915,9 @@ impl Render for DiskUsageView {
                 .child(div().flex_1().min_h_0().child(d))
                 .into_any_element();
         }
+        if tab == Tab::Cleanup {
+            return self.render_cleanup(header.into_any_element(), &p, cx);
+        }
 
         // ---- list
         let mut list = v_flex().id("du-list").flex_1().min_h_0().overflow_y_scroll().p_1();
@@ -646,7 +926,7 @@ impl Render for DiskUsageView {
             let frac = w as f32 / total as f32;
             let cat = category_of(t, id);
             let is_dir = t.is_dir(id);
-            let sel = self.selected == Some(id);
+            let sel = self.selected.contains(&id);
             let hov = self.hover == Some(id);
             list = list.child(
                 h_flex()
@@ -671,7 +951,7 @@ impl Render for DiskUsageView {
                     }))
                     .on_click(cx.listener(move |v, ev: &ClickEvent, window, cx| {
                         v.focus.focus(window, cx);
-                        v.activate(id, ev.click_count(), cx);
+                        v.click_row(Some(i), id, ev.click_count(), ev.modifiers().control, ev.modifiers().shift, cx);
                     }))
                     .on_mouse_down(MouseButton::Right, cx.listener(move |v, _, window, cx| v.context_menu(id, window, cx)))
                     .on_mouse_down(MouseButton::Middle, cx.listener(move |v, _, _, cx| v.open_in_new_tab(id, cx)))
@@ -701,12 +981,12 @@ impl Render for DiskUsageView {
 
         // ---- treemap
         let (aw, ah) = (f32::from(self.area.width), f32::from(self.area.height));
+        let cells: Vec<(u32, Rect, bool, bool)> = self.layout(aw, ah).iter().map(|c| (c.id, c.rect, c.head, c.nested)).collect();
         let hover = self.hover;
-        let selected = self.selected;
+        let selected = &self.selected;
         let dark = p.dark;
         let folder_bg = if dark { hsla(0., 0., 1., 0.07) } else { hsla(0., 0., 0., 0.06) };
         let folder_head = if dark { hsla(0., 0., 1., 0.12) } else { hsla(0., 0., 0., 0.10) };
-        let cells: Vec<(u32, Rect, bool, bool)> = self.layout(aw, ah).iter().map(|c| (c.id, c.rect, c.head, c.nested)).collect();
         let t = self.tree.as_ref().expect("tree");
         let mut map = div().relative().size_full().overflow_hidden();
         // a folder's label is measured as it is drawn, to tell how much of "name  size  share" fits (issue 1217)
@@ -716,7 +996,7 @@ impl Render for DiskUsageView {
         for (i, &(id, r, head, nested)) in cells.iter().enumerate() {
             let is_dir = t.is_dir(id);
             let cat = category_of(t, id);
-            let lit = hover == Some(id) || selected == Some(id);
+            let lit = hover == Some(id) || selected.contains(&id);
             let base = if is_dir {
                 if head { folder_head } else { folder_bg }
             } else {
@@ -755,7 +1035,8 @@ impl Render for DiskUsageView {
                 }))
                 .on_click(cx.listener(move |v, ev: &ClickEvent, window, cx| {
                     v.focus.focus(window, cx);
-                    v.activate(id, ev.click_count(), cx);
+                    let idx = v.kids.iter().position(|&k| k == id);
+                    v.click_row(idx, id, ev.click_count(), ev.modifiers().control, ev.modifiers().shift, cx);
                 }))
                 .on_mouse_down(MouseButton::Right, cx.listener(move |v, _, window, cx| v.context_menu(id, window, cx)))
                 .on_mouse_down(MouseButton::Middle, cx.listener(move |v, _, _, cx| v.open_in_new_tab(id, cx)));
@@ -828,9 +1109,12 @@ impl Render for DiskUsageView {
         .absolute()
         .size_full();
 
-        // ---- footer: what is under the pointer
-        let focus = hover.or(selected).unwrap_or(cur);
-        let foot = {
+        // ---- footer: what is under the pointer, or the active selection summary
+        let foot = if hover.is_none() && selected.len() > 1 {
+            let total_sel: u64 = selected.iter().filter(|&&id| id != 0).map(|&id| t.weight(id, metric)).sum();
+            format!("{} {}  ·  {}", selected.len(), t!("öğe"), format::size(total_sel))
+        } else {
+            let focus = hover.or_else(|| selected.iter().copied().next()).unwrap_or(cur);
             let path = t.path(focus);
             let mut s = format!("{}  ·  {}", path.to_string_lossy(), format::size(t.weight(focus, metric)));
             if t.is_dir(focus) {
@@ -905,6 +1189,76 @@ fn share_text(part: u64, whole: u64) -> Option<String> {
     }
     let pct = part as f64 * 100.0 / whole as f64;
     Some(if part > 0 && pct < 1.0 { format!("<{}", crate::i18n::pct(1.0)) } else { crate::i18n::pct(pct.round() as f32) })
+}
+
+/// Applies plain, Ctrl (toggle), Shift (range from anchor), and Ctrl+Shift (add range) selection on `kids`.
+fn click_select(selected: &mut HashSet<u32>, anchor: &mut Option<usize>, kids: &[u32], index: usize, id: u32, ctrl: bool, shift: bool) {
+    if shift && ctrl {
+        let a = (*anchor).unwrap_or(index).min(kids.len().saturating_sub(1));
+        let (lo, hi) = if a <= index { (a, index) } else { (index, a) };
+        if lo < kids.len() {
+            for &k in &kids[lo..=hi] {
+                selected.insert(k);
+            }
+        }
+        *anchor = Some(a);
+    } else if shift {
+        let a = (*anchor).unwrap_or(index).min(kids.len().saturating_sub(1));
+        let (lo, hi) = if a <= index { (a, index) } else { (index, a) };
+        selected.clear();
+        if lo < kids.len() {
+            for &k in &kids[lo..=hi] {
+                selected.insert(k);
+            }
+        }
+        *anchor = Some(a);
+    } else if ctrl {
+        if !selected.remove(&id) {
+            selected.insert(id);
+        }
+        *anchor = Some(index);
+    } else {
+        selected.clear();
+        selected.insert(id);
+        *anchor = Some(index);
+    }
+}
+
+#[cfg(test)]
+mod multi_select_tests {
+    use super::click_select;
+    use std::collections::HashSet;
+
+    #[test]
+    fn shift_and_ctrl_selection_behaves_like_explorer() {
+        let kids = [10, 20, 30, 40, 50];
+        let mut sel = HashSet::new();
+        let mut anchor = None;
+
+        // Plain click item 1 (id 20)
+        click_select(&mut sel, &mut anchor, &kids, 1, 20, false, false);
+        assert_eq!(sel, HashSet::from([20]));
+        assert_eq!(anchor, Some(1));
+
+        // Shift+click item 3 (id 40) -> selects 20, 30, 40, anchor stays 1
+        click_select(&mut sel, &mut anchor, &kids, 3, 40, false, true);
+        assert_eq!(sel, HashSet::from([20, 30, 40]));
+        assert_eq!(anchor, Some(1));
+
+        // Ctrl+click item 4 (id 50) -> toggles 50 on, anchor becomes 4
+        click_select(&mut sel, &mut anchor, &kids, 4, 50, true, false);
+        assert_eq!(sel, HashSet::from([20, 30, 40, 50]));
+        assert_eq!(anchor, Some(4));
+
+        // Ctrl+click item 2 (id 30) -> toggles 30 off, keeps rest
+        click_select(&mut sel, &mut anchor, &kids, 2, 30, true, false);
+        assert_eq!(sel, HashSet::from([20, 40, 50]));
+        assert_eq!(anchor, Some(2));
+
+        // Ctrl+Shift+click item 0 (id 10) -> adds range 0..=2 while keeping 40, 50
+        click_select(&mut sel, &mut anchor, &kids, 0, 10, true, true);
+        assert_eq!(sel, HashSet::from([10, 20, 30, 40, 50]));
+    }
 }
 
 #[cfg(test)]

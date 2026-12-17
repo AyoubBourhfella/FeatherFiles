@@ -33,6 +33,7 @@ mod archive_view;
 mod bookmarks;
 mod bulk_rename;
 mod calc;
+mod cleanup_presets;
 mod command_palette;
 mod conflict_dialog;
 mod ctx_menu;
@@ -44,6 +45,7 @@ mod desktop_page;
 mod dock_page;
 mod fluent_menu;
 mod flyout;
+mod folder_diff;
 mod glass;
 mod glass_watch;
 mod liquid;
@@ -526,18 +528,67 @@ pub(crate) fn activate_main_services(cx: &mut App) {
     cx.background_spawn(async { crate::admin_helper::check_version() }).detach();
     cx.spawn(async move |cx| {
         let mut last_trim = std::time::Instant::now();
+        let mut trimmed_while_idle = false;
         loop {
-            cx.background_executor().timer(std::time::Duration::from_secs(5)).await;
-            if settings::game_mode_auto() {
-                let fs = cx.background_executor().spawn(async { rf_win::dock::fullscreen::foreground_is_fullscreen() }).await;
-                let was = settings::set_game_mode_active(fs);
-                if fs && !was {
+            let game_auto = settings::game_mode_auto();
+            let game_manual = settings::game_mode_manual();
+            let bat_enabled = settings::battery_low_enabled();
+            let ultra = settings::ultra_resource_mode();
+            let low = settings::low_resource_mode();
+            let sleep_secs = if game_auto || game_manual || bat_enabled || ultra || low { 5 } else { 15 };
+            cx.background_executor().timer(std::time::Duration::from_secs(sleep_secs)).await;
+            if bat_enabled {
+                let on_battery = cx
+                    .background_executor()
+                    .spawn(async {
+                        let snap = rf_win::sysstatus::power::read();
+                        snap.present && !snap.on_ac
+                    })
+                    .await;
+                let was_bat = settings::set_battery_low_active(on_battery);
+                if on_battery && !was_bat {
+                    let _ = cx.update(|_| crate::image_cache::trim_shared_caches());
+                    cx.background_executor().spawn(async { rf_win::memory::trim_working_set() }).await;
+                }
+            } else if settings::battery_low_active() {
+                settings::set_battery_low_active(false);
+            }
+            let in_front = cx.background_executor().spawn(async { rf_win::window::app_in_front() }).await;
+            if in_front && !game_manual {
+                trimmed_while_idle = false;
+                if settings::game_mode_active() {
+                    settings::set_game_mode_active(false);
+                }
+                continue;
+            }
+            let (allow, deny) = settings::game_mode_lists();
+            if game_manual || game_auto {
+                let check_exe = !allow.is_empty() || !deny.is_empty();
+                let (fs, fg_exe) = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let fs = if game_auto { rf_win::dock::fullscreen::foreground_is_fullscreen() } else { false };
+                        let exe = if check_exe { rf_win::dock::fullscreen::foreground_exe_name() } else { None };
+                        (fs, exe)
+                    })
+                    .await;
+                let active = rf_win::dock::fullscreen::game_mode_should_activate(
+                    game_manual,
+                    game_auto,
+                    fs,
+                    fg_exe.as_deref(),
+                    &allow,
+                    &deny,
+                );
+                let was = settings::set_game_mode_active(active && !game_manual);
+                if active && !was && !game_manual {
                     let _ = cx.update(|cx| {
                         crate::image_cache::trim_shared_caches();
                         crate::thumb_cache::clear_all(cx);
                     });
                     cx.background_executor().spawn(async { rf_win::memory::trim_working_set() }).await;
                     last_trim = std::time::Instant::now();
+                    trimmed_while_idle = true;
                     continue;
                 }
             } else if settings::game_mode_active() {
@@ -547,7 +598,7 @@ pub(crate) fn activate_main_services(cx: &mut App) {
             let ultra = settings::ultra_resource_mode();
             let low = settings::low_resource_mode();
             let interval = if ultra { 20 } else { 60 };
-            if (ultra || low) && last_trim.elapsed().as_secs() >= interval && !rf_win::window::app_in_front() {
+            if (ultra || low) && !trimmed_while_idle && last_trim.elapsed().as_secs() >= interval {
                 if ultra {
                     let _ = cx.update(|cx| {
                         crate::image_cache::trim_shared_caches();
@@ -556,6 +607,7 @@ pub(crate) fn activate_main_services(cx: &mut App) {
                 }
                 cx.background_executor().spawn(async { rf_win::memory::trim_working_set() }).await;
                 last_trim = std::time::Instant::now();
+                trimmed_while_idle = true;
             }
         }
     })

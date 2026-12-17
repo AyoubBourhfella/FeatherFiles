@@ -3397,9 +3397,26 @@ impl Workspace {
         } else {
             Vec::new()
         };
+        let sessions = if mode == PaletteMode::Sessions {
+            cx.global::<crate::settings::Settings>()
+                .saved_sessions
+                .iter()
+                .map(|s| {
+                    let dual = s.panes.len();
+                    let detail = if dual > 0 {
+                        format!("{} {} · {} {}", s.tabs.len(), t!("sekme"), dual, t!("çift panel"))
+                    } else {
+                        format!("{} {}", s.tabs.len(), t!("sekme"))
+                    };
+                    crate::command_palette::SessionEntry { name: s.name.clone(), detail }
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         // (the terminal commands are offered only where a terminal can start)
         let terminal = self.active_tab().read(cx).location().path().is_some_and(crate::ctx_menu::can_open_terminal);
-        let pal = cx.new(|cx| CommandPalette::new(mode, folders, tabs, terminal, window, cx));
+        let pal = cx.new(|cx| CommandPalette::new(mode, folders, tabs, sessions, terminal, window, cx));
         self._palette_sub = Some(cx.subscribe_in(&pal, window, |this, _, ev: &PaletteEvent, window, cx| {
             this.palette = None;
             this._palette_sub = None;
@@ -3423,6 +3440,18 @@ impl Workspace {
                         this.open_tab(loc, window, cx);
                     }
                 }
+                PaletteEvent::OpenSession(name) => {
+                    if cx.global::<crate::settings::Settings>().sessions_in_this_window {
+                        this.take_named_session(name, window, cx);
+                    } else {
+                        open_named_session(name, cx);
+                    }
+                }
+                PaletteEvent::DeleteSession(name) => {
+                    let target = name.clone();
+                    crate::settings::update(cx, move |s| s.saved_sessions.retain(|x| x.name != target));
+                }
+                PaletteEvent::SaveNewSession => this.save_named_session(window, cx),
             }
             cx.notify();
         }));
@@ -4690,7 +4719,10 @@ impl Workspace {
                 .border_color(p.border)
                 .text_xs()
                 .text_color(p.text_secondary)
-                .when(!popups_open, |d| d.tooltip(|w, cx| gpui_kit::component::tooltip::Tooltip::new(t!("Kayıtlı oturum")).build(w, cx)))
+                .cursor_pointer()
+                .hover(|s| s.bg(p.pressed))
+                .when(!popups_open, |d| d.tooltip(|w, cx| gpui_kit::component::tooltip::Tooltip::new(t!("Oturum profilleri…")).build(w, cx)))
+                .on_click(cx.listener(|this, _, window, cx| this.toggle_palette(crate::command_palette::PaletteMode::Sessions, window, cx)))
                 .child(Icon::new(L::Layers).size(px(13.)).text_color(p.accent))
                 .child(div().min_w_0().truncate().child(name))
         });
@@ -10326,6 +10358,13 @@ impl Render for Workspace {
                 this.toggle_palette(crate::command_palette::PaletteMode::Folders, window, cx)
             }))
             .on_action(cx.listener(|this, _: &SearchTabs, window, cx| this.toggle_palette(crate::command_palette::PaletteMode::Tabs, window, cx)))
+            .on_action(cx.listener(|this, _: &SwitchSession, window, cx| this.toggle_palette(crate::command_palette::PaletteMode::Sessions, window, cx)))
+            .on_action(cx.listener(|this, _: &CompareFolders, _, cx| {
+                let t = &this.tabs[this.active];
+                let left = t.left.read(cx).location().path().map(|p| p.to_path_buf());
+                let right = t.right.as_ref().and_then(|r| r.read(cx).location().path().map(|p| p.to_path_buf()));
+                crate::folder_diff::open(left, right, cx);
+            }))
             .on_action(cx.listener(|this, _: &QuickJump, window, cx| this.toggle_quick_jump(window, cx)))
             .on_action(cx.listener(|this, _: &GoSettings, window, cx| this.navigate(Location::Settings, window, cx)))
             .on_action(cx.listener(|this, _: &GoRecycleBin, window, cx| this.navigate(Location::RecycleBin, window, cx)))

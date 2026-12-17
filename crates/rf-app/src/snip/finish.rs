@@ -9,9 +9,9 @@ use std::sync::Arc;
 use gpui_kit::RenderImage;
 use rf_core::desktop::geom::Rect;
 use rf_win::snip::clip::{ClipApi, SystemClipboard, write};
-use rf_win::snip::encode::Formats;
+use rf_win::snip::encode::{FileFormat, Formats, decode_png, encode_file};
 use rf_win::snip::frame::{Part, crop_parts};
-use rf_win::snip::save::{LocalTime, save_png};
+use rf_win::snip::save::{LocalTime, save_bytes, save_png};
 
 use super::plan::Outcome;
 
@@ -53,18 +53,40 @@ impl Made {
     }
 }
 
-/// The steps. `save_dir`: `Some` writes the PNG there too (the setting that saves every snip).
+/// The steps. `save_dir`: `Some` writes the picture there too in PNG (the default format).
 pub fn process(parts: &[Part<'_>], region: Rect, save_dir: Option<&Path>, clip: &mut dyn ClipApi, now: &LocalTime) -> Made {
+    process_with_format(parts, region, save_dir, FileFormat::Png, clip, now)
+}
+
+/// Runs the cut, clipboard export, and optional disk save using `format` for the saved file while keeping clipboard PNG.
+pub fn process_with_format(
+    parts: &[Part<'_>],
+    region: Rect,
+    save_dir: Option<&Path>,
+    format: FileFormat,
+    clip: &mut dyn ClipApi,
+    now: &LocalTime,
+) -> Made {
     let Some(frame) = crop_parts(parts, region) else {
         return Made { outcome: Outcome { size: None, copied: Err("the region could not be cut".into()), saved: None, has_png: false }, png: None };
     };
     let size = (frame.width, frame.height);
-    let formats = Formats::of(&frame);
+    let mut formats = Formats::of(&frame);
+    let custom_bytes = (save_dir.is_some() && format != FileFormat::Png).then(|| encode_file(&frame, format));
     drop(frame);
     let copied = write(clip, &formats);
-    let png = (!formats.png.is_empty()).then(|| Arc::new(formats.png.clone()));
-    let saved = match (save_dir, &png) {
-        (Some(dir), Some(png)) => Some(save_png(dir, png, &stem(), now).map_err(|e| e.to_string())),
+    formats.dib = Vec::new();
+    formats.dibv5 = Vec::new();
+    let png = (!formats.png.is_empty()).then(|| Arc::new(formats.png));
+    let saved = match (save_dir, &png, custom_bytes) {
+        (Some(dir), _, Some(bytes)) => {
+            if bytes.is_empty() {
+                Some(Err("encode failed".into()))
+            } else {
+                Some(save_bytes(dir, &bytes, &stem(), format.ext(), now).map_err(|e| e.to_string()))
+            }
+        }
+        (Some(dir), Some(png), None) => Some(save_png(dir, png, &stem(), now).map_err(|e| e.to_string())),
         _ => None,
     };
     Made { outcome: Outcome { size: Some(size), copied, saved, has_png: png.is_some() }, png }
@@ -86,21 +108,48 @@ impl ClipApi for NoClipboard {
     fn close(&mut self) {}
 }
 
+/// Resolves the save directory: explicit custom folder when non-empty, otherwise `Pictures\Screenshots`.
+pub fn resolve_save_dir(custom_dir: Option<&Path>) -> Option<std::path::PathBuf> {
+    custom_dir
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|p| p.to_path_buf())
+        .or_else(rf_win::snip::save::screenshots_dir)
+}
+
 /// The real thing, for a thread of its own: the clipboard, the folder and the clock are the system's.
-pub fn run(sources: &[Source], region: Rect, autosave: bool) -> Made {
+pub fn run(sources: &[Source], region: Rect, autosave: bool, format: FileFormat, custom_dir: Option<&Path>) -> Made {
     let parts: Vec<Part<'_>> = sources.iter().map(Source::part).collect();
-    let dir = if autosave { rf_win::snip::save::screenshots_dir() } else { None };
+    let dir = if autosave { resolve_save_dir(custom_dir) } else { None };
     let now = rf_win::snip::save::local_time();
     match SystemClipboard::new() {
-        Ok(mut clip) => process(&parts, region, dir.as_deref(), &mut clip, &now),
-        Err(e) => process(&parts, region, dir.as_deref(), &mut NoClipboard(e), &now),
+        Ok(mut clip) => process_with_format(&parts, region, dir.as_deref(), format, &mut clip, &now),
+        Err(e) => process_with_format(&parts, region, dir.as_deref(), format, &mut NoClipboard(e), &now),
     }
 }
 
-/// `Kaydet`: writes the PNG to `Pictures\Screenshots` under the name for this moment. Runs on a thread of its own.
-pub fn save_now(png: &[u8]) -> Result<std::path::PathBuf, String> {
-    let dir = rf_win::snip::save::screenshots_dir().ok_or_else(|| "the Pictures folder could not be found".to_string())?;
-    save_png(&dir, png, &stem(), &rf_win::snip::save::local_time()).map_err(|e| e.to_string())
+/// `Kaydet`: writes the picture to `custom_dir` (or `Pictures\Screenshots`) in `format`. Runs on a thread of its own.
+pub fn save_now(png: &[u8], format: FileFormat, custom_dir: Option<&Path>) -> Result<std::path::PathBuf, String> {
+    let dir = resolve_save_dir(custom_dir).ok_or_else(|| "the Pictures folder could not be found".to_string())?;
+    let now = rf_win::snip::save::local_time();
+    match format {
+        FileFormat::Png => save_png(&dir, png, &stem(), &now).map_err(|e| e.to_string()),
+        FileFormat::Jpeg | FileFormat::Webp => {
+            let frame = decode_png(png).ok_or_else(|| "could not decode snip".to_string())?;
+            let bytes = encode_file(&frame, format);
+            if bytes.is_empty() {
+                return Err("could not encode snip".to_string());
+            }
+            save_bytes(&dir, &bytes, &stem(), format.ext(), &now).map_err(|e| e.to_string())
+        }
+    }
+}
+
+/// Saves a rendered annotated `Frame` directly in `format` without round-tripping through PNG.
+pub fn save_frame_now(frame: &rf_win::snip::frame::Frame, format: FileFormat, custom_dir: Option<&Path>) -> Result<std::path::PathBuf, String> {
+    let dir = resolve_save_dir(custom_dir).ok_or_else(|| "the Pictures folder could not be found".to_string())?;
+    let now = rf_win::snip::save::local_time();
+    let bytes = encode_file(frame, format);
+    save_bytes(&dir, &bytes, &stem(), format.ext(), &now).map_err(|e| e.to_string())
 }
 
 /// The start of a saved snip's name, in the interface's language ("Screen snip" in English).
@@ -289,5 +338,16 @@ mod tests {
         let f = Frame { width: 1, height: 1, bgra: vec![1, 2, 3, 255] };
         let e = write(&mut n, &Formats::of(&f)).unwrap_err();
         assert!(e.contains("no window"), "{e}");
+    }
+
+    #[test]
+    fn custom_format_writes_jpeg_file_while_keeping_png_for_notice() {
+        let a = marked(40, 30, 7);
+        let parts = [Part { rect: Rect::new(0, 0, 40, 30), width: 40, height: 30, bgra: &a.bgra }];
+        let s = Scratch::new("jpgfmt");
+        let made = process_with_format(&parts, Rect::new(0, 0, 20, 20), Some(&s.0), FileFormat::Jpeg, &mut Fake::default(), &NOW);
+        let path = made.outcome.saved.clone().unwrap().unwrap();
+        assert_eq!(path.extension().and_then(|e| e.to_str()), Some("jpg"));
+        assert!(made.png.is_some());
     }
 }

@@ -583,6 +583,64 @@ pub fn on_primary() -> bool {
     on_monitor(m.rect)
 }
 
+/// Returns the lowercase `.exe` file name of the active foreground window (excluding our own process).
+pub fn foreground_exe_name() -> Option<String> {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{
+        GetCurrentProcessId, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        if hwnd.0.is_null() {
+            return None;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == 0 || pid == GetCurrentProcessId() {
+            return None;
+        }
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut buf = [0u16; 1024];
+        let mut n = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, windows::core::PWSTR(buf.as_mut_ptr()), &mut n).is_ok();
+        let _ = CloseHandle(h);
+        if !ok {
+            return None;
+        }
+        let path = String::from_utf16_lossy(&buf[..n as usize]).to_ascii_lowercase();
+        let file = path.rsplit(['\\', '/']).next().unwrap_or(&path);
+        (!file.is_empty()).then(|| file.to_string())
+    }
+}
+
+/// Pure Game Mode verdict combining manual override, auto fullscreen detection, custom allowlist (always Game Mode even
+/// when windowed), and custom denylist (never auto Game Mode even when fullscreen).
+pub fn game_mode_should_activate(
+    manual: bool,
+    auto_enabled: bool,
+    is_fullscreen: bool,
+    fg_exe: Option<&str>,
+    allowlist: &[String],
+    denylist: &[String],
+) -> bool {
+    if manual {
+        return true;
+    }
+    if !auto_enabled {
+        return false;
+    }
+    if let Some(exe) = fg_exe {
+        if denylist.iter().any(|x| x == exe) {
+            return false;
+        }
+        if allowlist.iter().any(|x| x == exe) {
+            return true;
+        }
+    }
+    is_fullscreen
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -776,5 +834,17 @@ mod tests {
         on_primary(); // must not panic or hang
         on_monitor(MON);
         on_monitor(Rect::new(1920, 0, 3840, 1080));
+    }
+
+    #[test]
+    fn game_mode_verdict_respects_manual_allowlist_and_denylist() {
+        let allow = parse_ignored("Minecraft, cyber.exe");
+        let deny = parse_ignored("chrome, vlc");
+        assert!(game_mode_should_activate(true, false, false, Some("chrome.exe"), &allow, &deny));
+        assert!(!game_mode_should_activate(false, false, true, Some("minecraft.exe"), &allow, &deny));
+        assert!(!game_mode_should_activate(false, true, true, Some("chrome.exe"), &allow, &deny));
+        assert!(game_mode_should_activate(false, true, false, Some("minecraft.exe"), &allow, &deny));
+        assert!(game_mode_should_activate(false, true, true, Some("eldenring.exe"), &allow, &deny));
+        assert!(!game_mode_should_activate(false, true, false, Some("notepad.exe"), &allow, &deny));
     }
 }

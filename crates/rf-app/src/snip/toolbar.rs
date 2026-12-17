@@ -92,6 +92,54 @@ impl Render for ToolbarView {
                     .on_click(cx.listener(move |this, _, _, cx| this.set_mode(mode, cx))),
             );
         }
+        let delay = super::delay_secs();
+        let delay_label = match delay {
+            3 => "3s",
+            5 => "5s",
+            _ => "0s",
+        };
+        bar = bar
+            .child(div().w(px(1.)).h(px(22.)).mx(px(4.)).flex_shrink_0().bg(look.pal.separator().hsla()))
+            .child(
+                h_flex()
+                    .id("snip-delay")
+                    .h(px(36.))
+                    .px(px(8.))
+                    .gap(px(5.))
+                    .items_center()
+                    .rounded(px(8.))
+                    .cursor_pointer()
+                    .when(delay > 0, |d| d.bg(look.pal.field_fill().hsla()))
+                    .hover(move |s| s.bg(hover))
+                    .active(move |s| s.bg(pressed))
+                    .tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(t!("Gecikme süresi (0 / 3 / 5 sn)")).build(w, cx))
+                    .child(Icon::new(L::Clock).size(px(14.)))
+                    .child(delay_label)
+                    .on_click(cx.listener(|_, _, _, cx| {
+                        super::cycle_delay();
+                        cx.notify();
+                    })),
+            )
+            .when(delay > 0, |b| {
+                b.child(
+                    h_flex()
+                        .id("snip-recapture")
+                        .size(px(36.))
+                        .flex_shrink_0()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(8.))
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(hover))
+                        .active(move |s| s.bg(pressed))
+                        .tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(t!("Gecikmeli yeniden yakala")).build(w, cx))
+                        .child(Icon::new(L::RotateCw).size(px(15.)))
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            let secs = super::delay_secs();
+                            cx.defer(move |cx| super::recapture_after_delay(secs, cx));
+                        })),
+                )
+            });
         bar.child(div().w(px(1.)).h(px(22.)).mx(px(4.)).flex_shrink_0().bg(look.pal.separator().hsla())).child(
             h_flex()
                 .id("snip-close")

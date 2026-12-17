@@ -2994,31 +2994,34 @@ pub fn run(messages: Option<UnboundedReceiver<String>>, cx: &mut App) {
     // Trim idle Dock memory in Low / Ultra / active Game Mode when no Dock popup is open.
     cx.spawn(async move |cx| {
         let mut last_trim = Instant::now();
+        let mut trimmed_while_idle = false;
         loop {
             cx.background_executor().timer(Duration::from_secs(10)).await;
             let action = cx.update(|cx| {
                 if cx.try_global::<Host>().is_none() {
                     return None;
                 }
+                let popup_open = super::panel::is_open(cx)
+                    || super::app_menu::is_open(cx)
+                    || super::island_menu::is_open(cx)
+                    || super::sys_menu::is_open(cx);
                 let ultra = crate::settings::ultra_resource_mode();
                 let low = crate::settings::low_resource_mode();
                 let interval = if ultra { 20 } else { 60 };
-                let due = (ultra || low)
-                    && last_trim.elapsed().as_secs() >= interval
-                    && (any_fullscreen(cx)
-                        || (!super::panel::is_open(cx)
-                            && !super::app_menu::is_open(cx)
-                            && !super::island_menu::is_open(cx)
-                            && !super::sys_menu::is_open(cx)));
-                Some((due, ultra))
+                let idle = any_fullscreen(cx) || !popup_open;
+                let due = (ultra || low) && idle && !trimmed_while_idle && last_trim.elapsed().as_secs() >= interval;
+                Some((due, ultra, popup_open))
             });
-            let Some((due, ultra)) = action else { break };
-            if due {
+            let Some((due, ultra, popup_open)) = action else { break };
+            if popup_open {
+                trimmed_while_idle = false;
+            } else if due {
                 if ultra {
                     let _ = cx.update(|_| crate::image_cache::trim_shared_caches());
                 }
                 cx.background_executor().spawn(async { rf_win::memory::trim_working_set() }).await;
                 last_trim = Instant::now();
+                trimmed_while_idle = true;
             }
         }
     })

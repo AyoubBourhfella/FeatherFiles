@@ -2245,7 +2245,7 @@ impl CcView {
     /// own three at the right. All of one size, which gets smaller when the user shows more buttons than fit at the full one.
     fn render_bottom(&self, look: &Look, words: Words, cx: &mut Context<Self>) -> AnyElement {
         let (state, quick) = (self.quick_state(), self.quick_now(cx));
-        let (size, gap) = cc_model::bottom_buttons(quick.len() + 3, cc_model::WIDTH - 2.0 * cc_model::PAD);
+        let (size, gap) = cc_model::bottom_buttons(quick.len() + 4, cc_model::WIDTH - 2.0 * cc_model::PAD);
         let mut left = h_flex().gap(px(gap)).items_center();
         for q in quick {
             let stop = self.stop("cc-quick", q as usize, cx);
@@ -2254,10 +2254,29 @@ impl CcView {
                     .on_click(cx.listener(move |this, _, _, cx| this.press_quick(q, cx))),
             );
         }
-        let (focus, snip_focus, edit_focus) = (self.stop("cc-gear", 0, cx), self.stop("cc-snip", 0, cx), self.stop("cc-edit", 0, cx));
+        let game_on = crate::settings::game_mode_active();
+        let (focus, snip_focus, edit_focus, game_focus) = (
+            self.stop("cc-gear", 0, cx),
+            self.stop("cc-snip", 0, cx),
+            self.stop("cc-edit", 0, cx),
+            self.stop("cc-game", 0, cx),
+        );
         let right = h_flex()
             .gap(px(gap))
             .items_center()
+            .child(
+                self.round_button("cc-game", L::Gamepad2, size, game_on, look, (Some(&game_focus), Some(t!("Oyun modu"))))
+                    .on_click(cx.listener(|_, _, _, cx| {
+                        let next = !cx.global::<crate::settings::Settings>().game_mode_manual;
+                        crate::settings::update(cx, |s| s.game_mode_manual = next);
+                        if next {
+                            crate::image_cache::trim_shared_caches();
+                            crate::thumb_cache::clear_all(cx);
+                            std::thread::spawn(rf_win::memory::trim_working_set);
+                        }
+                        cx.notify();
+                    })),
+            )
             .child(
                 self.round_button("cc-edit", L::SlidersHorizontal, size, false, look, (Some(&edit_focus), Some(t!("Paneli düzenle"))))
                     .on_click(cx.listener(|this, _, _, cx| this.open_edit(cx))),

@@ -50,9 +50,9 @@ pub struct TrayShape {
 }
 
 /// The right island's controls: the tray strip's cells and chevron (when there is a strip, which makes the island `tray_extra` units
-/// wider), the island's own `buttons` (network, volume, Windows Security, safe removal: as many as it shows now, whichever they are),
+/// wider), optional system/network telemetry (`sysmon_box_w`, total `sysmon_extra` with separator), the island's own `buttons`,
 /// the clock and the bell, in the order and at the distances `right.rs` builds them.
-pub fn right_controls(clock_width: f32, tray: Option<TrayShape>, tray_extra: f32, buttons: usize) -> Vec<Box4> {
+pub fn right_controls_with_extra(clock_width: f32, tray: Option<TrayShape>, tray_extra: f32, sysmon_box_w: f32, sysmon_extra: f32, buttons: usize) -> Vec<Box4> {
     let y = |h: f32| (SIDE_HEIGHT - h) / 2.0;
     let mut out = Vec::new();
     let mut x = plan::SIDE_PAD;
@@ -67,6 +67,10 @@ pub fn right_controls(clock_width: f32, tray: Option<TrayShape>, tray_extra: f32
         }
         x += tray_extra;
     }
+    if sysmon_extra > 0.0 && sysmon_box_w > 0.0 {
+        out.push([x, y(plan::CLOCK_H), sysmon_box_w, plan::CLOCK_H]);
+        x += sysmon_extra;
+    }
     // the island's own buttons, a gap between two of them, then (when there is any) the separator between its gaps: `right.rs`
     for i in 0..buttons {
         out.push([x + i as f32 * (plan::BUTTON + plan::RIGHT_GAP), y(plan::BUTTON), plan::BUTTON, plan::BUTTON]);
@@ -76,6 +80,10 @@ pub fn right_controls(clock_width: f32, tray: Option<TrayShape>, tray_extra: f32
     out.push([clock, y(plan::CLOCK_H), clock_width, plan::CLOCK_H]);
     out.push([bell, y(plan::BUTTON), plan::BUTTON, plan::BUTTON]);
     out
+}
+
+pub fn right_controls(clock_width: f32, tray: Option<TrayShape>, tray_extra: f32, buttons: usize) -> Vec<Box4> {
+    right_controls_with_extra(clock_width, tray, tray_extra, 0.0, 0.0, buttons)
 }
 
 /// A side island's empty glass at `point` (dock units from its glass's top left corner)? `width` and `height` are the glass's as it

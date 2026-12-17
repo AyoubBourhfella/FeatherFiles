@@ -2,8 +2,10 @@
 
 pub mod ical;
 pub mod addrcmd;
+pub mod content_search;
 pub mod entry;
 pub mod filediff;
+pub mod folder_diff;
 pub mod format;
 pub mod history;
 pub mod hotkey;

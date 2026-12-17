@@ -149,16 +149,16 @@ impl Mods {
     /// (for instance, when its key-up happened while an elevated window or UAC prompt was in front).
     /// A modifier's own key-down event is never cleared before `observe`.
     pub fn reconcile_released(&mut self, vk: u32, down: bool, is_down: impl Fn(u32) -> bool) {
-        if self.lshift && !(down && matches!(vk, VK_LSHIFT | VK_SHIFT)) && !is_down(VK_LSHIFT) {
+        if self.lshift && !(down && matches!(vk, VK_LSHIFT | VK_SHIFT)) && !is_down(VK_LSHIFT) && !is_down(VK_SHIFT) {
             self.lshift = false;
         }
-        if self.rshift && !(down && vk == VK_RSHIFT) && !is_down(VK_RSHIFT) {
+        if self.rshift && !(down && vk == VK_RSHIFT) && !is_down(VK_RSHIFT) && !is_down(VK_SHIFT) {
             self.rshift = false;
         }
-        if self.lctrl && !(down && matches!(vk, VK_LCONTROL | VK_CONTROL)) && !is_down(VK_LCONTROL) {
+        if self.lctrl && !(down && matches!(vk, VK_LCONTROL | VK_CONTROL)) && !is_down(VK_LCONTROL) && !is_down(VK_CONTROL) {
             self.lctrl = false;
         }
-        if self.rctrl && !(down && vk == VK_RCONTROL) && !is_down(VK_RCONTROL) {
+        if self.rctrl && !(down && vk == VK_RCONTROL) && !is_down(VK_RCONTROL) && !is_down(VK_CONTROL) {
             self.rctrl = false;
         }
     }
@@ -832,6 +832,11 @@ mod tests {
         let mut mods2 = Mods::seeded(false, false, true, false);
         mods2.reconcile_released(VK_LCONTROL, true, |_| false);
         assert!(mods2.ctrl());
+
+        // Preserves generic VK_SHIFT / VK_CONTROL when reported by virtual/driver input.
+        let mut mods3 = Mods::seeded(true, false, true, false);
+        mods3.reconcile_released(0x5B, true, |vk| vk == VK_SHIFT || vk == VK_CONTROL);
+        assert!(mods3.shift() && mods3.ctrl());
     }
 }
 

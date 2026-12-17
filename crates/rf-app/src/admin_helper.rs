@@ -274,7 +274,13 @@ pub fn toggle(on: bool, cx: &mut App) {
         }
         *NOTE.lock() = Some(words(o));
         BUSY.store(false, Ordering::Relaxed);
-        cx.update(|cx| cx.refresh_windows());
+        cx.update(|cx| {
+            crate::shell::keylayer::wake_elevated(cx);
+            cx.refresh_windows();
+        });
+        if matches!(o, Outcome::Ready | Outcome::Removed) {
+            cx.background_executor().spawn(async { crate::dock::control::reload_if_running() }).detach();
+        }
     })
     .detach();
 }

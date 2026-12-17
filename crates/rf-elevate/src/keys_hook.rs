@@ -135,16 +135,16 @@ impl Mods {
     }
 
     fn reconcile_released(&mut self, vk: u32, down: bool, is_down: &dyn Fn(u32) -> bool) {
-        if self.lshift && !(down && matches!(vk, VK_LSHIFT | VK_SHIFT)) && !is_down(VK_LSHIFT) {
+        if self.lshift && !(down && matches!(vk, VK_LSHIFT | VK_SHIFT)) && !is_down(VK_LSHIFT) && !is_down(VK_SHIFT) {
             self.lshift = false;
         }
-        if self.rshift && !(down && vk == VK_RSHIFT) && !is_down(VK_RSHIFT) {
+        if self.rshift && !(down && vk == VK_RSHIFT) && !is_down(VK_RSHIFT) && !is_down(VK_SHIFT) {
             self.rshift = false;
         }
-        if self.lctrl && !(down && matches!(vk, VK_LCONTROL | VK_CONTROL)) && !is_down(VK_LCONTROL) {
+        if self.lctrl && !(down && matches!(vk, VK_LCONTROL | VK_CONTROL)) && !is_down(VK_LCONTROL) && !is_down(VK_CONTROL) {
             self.lctrl = false;
         }
-        if self.rctrl && !(down && vk == VK_RCONTROL) && !is_down(VK_RCONTROL) {
+        if self.rctrl && !(down && vk == VK_RCONTROL) && !is_down(VK_RCONTROL) && !is_down(VK_CONTROL) {
             self.rctrl = false;
         }
     }
@@ -869,10 +869,13 @@ pub(crate) fn serve_keys_pipe(sid: String, running: Arc<AtomicBool>, active: Arc
 pub struct ElevatedKeysClient {
     pipe: HANDLE,
     write_lock: std::sync::Mutex<()>,
+    read_lock: std::sync::Mutex<()>,
+    write_ev: OvEvent,
+    read_ev: OvEvent,
 }
 
-// SAFETY: the pipe HANDLE is valid for the lifetime of ElevatedKeysClient, writes are serialized by `write_lock`,
-// and concurrent read + write use independent OVERLAPPED structs and events.
+// SAFETY: the pipe HANDLE is valid for the lifetime of ElevatedKeysClient, writes and reads are serialized by
+// `write_lock` / `read_lock`, and concurrent read + write use independent OVERLAPPED structs and events.
 unsafe impl Send for ElevatedKeysClient {}
 unsafe impl Sync for ElevatedKeysClient {}
 
@@ -886,14 +889,13 @@ impl Drop for ElevatedKeysClient {
 impl ElevatedKeysClient {
     pub fn send_ctrl(&self, ctrl: KeysCtrl) -> bool {
         let Ok(_guard) = self.write_lock.lock() else { return false };
-        let Some(ev) = OvEvent::new() else { return false };
-        write_all_ov(self.pipe, ev.0, &ctrl.encode())
+        write_all_ov(self.pipe, self.write_ev.0, &ctrl.encode())
     }
 
     pub fn read_event(&self) -> Option<u32> {
-        let ev = OvEvent::new()?;
+        let Ok(_guard) = self.read_lock.lock() else { return None };
         let mut buf = [0u8; EVENT_FRAME_LEN];
-        read_exact_ov(self.pipe, ev.0, &mut buf).then(|| u32::from_le_bytes(buf))
+        read_exact_ov(self.pipe, self.read_ev.0, &mut buf).then(|| u32::from_le_bytes(buf))
     }
 
     pub fn close(&self) {
@@ -937,7 +939,17 @@ pub fn connect_keys() -> Result<ElevatedKeysClient, CallError> {
         let _ = unsafe { CloseHandle(pipe) };
         return Err(CallError::WrongServer);
     }
-    Ok(ElevatedKeysClient { pipe, write_lock: std::sync::Mutex::new(()) })
+    let (Some(write_ev), Some(read_ev)) = (OvEvent::new(), OvEvent::new()) else {
+        let _ = unsafe { CloseHandle(pipe) };
+        return Err(CallError::NotReached);
+    };
+    Ok(ElevatedKeysClient {
+        pipe,
+        write_lock: std::sync::Mutex::new(()),
+        read_lock: std::sync::Mutex::new(()),
+        write_ev,
+        read_ev,
+    })
 }
 
 // ---------------------------------------------------------------- tests (pure, no real Win32 hook)
@@ -1062,5 +1074,24 @@ mod tests {
         let k = tracker.observe_ex(VK_LWIN, 0x5B, 0, 0, false);
         assert!(!layer.on_event(&k, &|_q: u32| false));
         assert!(drain(&shared).is_empty());
+    }
+
+    #[test]
+    fn elevated_layer_preserves_generic_vk_shift_for_win_shift_s() {
+        let (shared, _clock, _mask, mut tracker, mut layer) = rig();
+        let probe = |q: u32| q == VK_SHIFT || q == VK_LWIN;
+        let k = tracker.observe_ex(VK_SHIFT, 0x2A, 0, 0, true);
+        assert!(!layer.on_event(&k, &probe));
+        let k = tracker.observe_ex(VK_LWIN, 0x5B, 0, 0, true);
+        assert!(!layer.on_event(&k, &probe));
+        let k = tracker.observe_ex(VK_S, SCAN_S, 0, 0, true);
+        assert!(layer.on_event(&k, &probe));
+        let k = tracker.observe_ex(VK_S, SCAN_S, 0, 0, false);
+        assert!(layer.on_event(&k, &probe));
+        let k = tracker.observe_ex(VK_LWIN, 0x5B, 0, 0, false);
+        assert!(!layer.on_event(&k, &|q: u32| q == VK_SHIFT));
+        let k = tracker.observe_ex(VK_SHIFT, 0x2A, 0, 0, false);
+        assert!(!layer.on_event(&k, &|_q: u32| false));
+        assert_eq!(drain(&shared), vec![Posted::WinCombo(Combo::Snip)]);
     }
 }

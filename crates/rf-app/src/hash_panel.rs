@@ -47,6 +47,7 @@ pub struct HashPanel {
     total: u64,
     hashes: Option<Hashes>,
     cancel: Arc<AtomicBool>,
+    quick_verify: Option<Entity<InputState>>,
     compare: Vec<Entity<InputState>>,
     copied: Option<usize>,
     _subs: Vec<Subscription>,
@@ -69,6 +70,7 @@ impl HashPanel {
             total: 0,
             hashes: None,
             cancel: Arc::new(AtomicBool::new(false)),
+            quick_verify: None,
             compare: Vec::new(),
             copied: None,
             _subs: Vec::new(),
@@ -176,6 +178,15 @@ impl HashPanel {
     }
 
     fn ensure_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.quick_verify.is_none() {
+            let input = cx.new(|cx| InputState::new(window, cx).placeholder(crate::t!("Beklenen hash'i yapıştır (tüm algoritmalarda ara)")));
+            self._subs.push(cx.subscribe_in(&input, window, |_, _, ev: &InputEvent, _, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    cx.notify();
+                }
+            }));
+            self.quick_verify = Some(input);
+        }
         if !self.compare.is_empty() {
             return;
         }
@@ -188,6 +199,14 @@ impl HashPanel {
             }));
             self.compare.push(input);
         }
+    }
+
+    fn paste_quick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) else { return };
+        if let Some(q) = &self.quick_verify {
+            q.update(cx, |s, cx| s.set_value(text, window, cx));
+        }
+        cx.notify();
     }
 
     fn copy(&mut self, i: usize, text: String, cx: &mut Context<Self>) {
@@ -216,6 +235,42 @@ fn diff_marks(computed: &str, typed: &str) -> Vec<(Option<char>, bool)> {
 fn normalize(s: &str) -> String {
     let t: String = s.chars().filter(|c| !c.is_whitespace()).collect::<String>().to_lowercase();
     t.strip_prefix("0x").map(str::to_string).unwrap_or(t)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum QuickMatch {
+    Matched(&'static str),
+    Mismatch(Option<&'static str>),
+}
+
+/// Strips optional `sha256:` / `md5:` / etc. prefixes and matches a pasted hash against all computed algorithms.
+pub(crate) fn match_any_hash(computed: &[(&'static str, &str)], pasted: &str) -> Option<QuickMatch> {
+    let mut s = pasted.trim();
+    if let Some((prefix, rest)) = s.split_once(':') {
+        let p = prefix.trim().to_ascii_lowercase();
+        if matches!(p.as_str(), "md5" | "sha1" | "sha-1" | "sha256" | "sha-256" | "sha384" | "sha-384" | "sha512" | "sha-512" | "crc32") {
+            s = rest;
+        }
+    }
+    let norm = normalize(s);
+    if norm.is_empty() {
+        return None;
+    }
+    for &(algo, val) in computed {
+        if normalize(val) == norm {
+            return Some(QuickMatch::Matched(algo));
+        }
+    }
+    let guess = match norm.len() {
+        8 => Some("CRC32"),
+        32 => Some("MD5"),
+        40 => Some("SHA-1"),
+        64 => Some("SHA-256"),
+        96 => Some("SHA-384"),
+        128 => Some("SHA-512"),
+        _ => None,
+    };
+    Some(QuickMatch::Mismatch(guess))
 }
 
 impl Render for HashPanel {
@@ -302,6 +357,55 @@ impl Render for HashPanel {
         };
 
         let values = self.values();
+        let quick_raw = self.quick_verify.as_ref().map(|q| q.read(cx).value().to_string()).unwrap_or_default();
+        let quick_match = values.and_then(|v| {
+            let pairs: Vec<(&'static str, &str)> = ALGOS.iter().copied().zip(v).collect();
+            match_any_hash(&pairs, &quick_raw)
+        });
+        let quick_bar = self.quick_verify.as_ref().map(|qv| {
+            v_flex()
+                .gap_1()
+                .p_2()
+                .rounded(theme::RADIUS)
+                .bg(p.hover)
+                .child(
+                    h_flex()
+                        .gap_1()
+                        .items_center()
+                        .child(div().flex_1().min_w_0().child(crate::text_menu::input(qv)))
+                        .child(
+                            h_flex()
+                                .id("hp-quick-paste")
+                                .h(px(26.))
+                                .px_2()
+                                .gap_1()
+                                .items_center()
+                                .rounded(theme::RADIUS_SM)
+                                .bg(p.pressed)
+                                .cursor_pointer()
+                                .text_xs()
+                                .child(Icon::new(L::ClipboardPaste).size(px(13.)))
+                                .child(t!("Yapıştır"))
+                                .on_click(cx.listener(|this, _, window, cx| this.paste_quick(window, cx))),
+                        ),
+                )
+                .when_some(quick_match, |d, qm| {
+                    let (icon, color, text) = match qm {
+                        QuickMatch::Matched(algo) => (L::CircleCheck, green, format!("{algo} {}", t!("eşleşiyor"))),
+                        QuickMatch::Mismatch(Some(algo)) => (L::CircleX, p.danger, format!("{} ({algo})", t!("Eşleşmiyor"))),
+                        QuickMatch::Mismatch(None) => (L::CircleX, p.danger, t!("Eşleşmiyor").to_string()),
+                    };
+                    d.child(
+                        h_flex()
+                            .gap_1()
+                            .items_center()
+                            .text_xs()
+                            .text_color(color)
+                            .child(Icon::new(icon).size(px(14.)))
+                            .child(text),
+                    )
+                })
+        });
         let mut rows = v_flex().gap_2();
         for (i, algo) in ALGOS.iter().enumerate() {
             let value = values.map(|v| v[i].to_string());
@@ -385,19 +489,35 @@ impl Render for HashPanel {
             );
         }
 
-        v_flex().w_full().gap_3().p_3().child(header).child(status).child(rows)
+        v_flex().w_full().gap_3().p_3().child(header).child(status).children(quick_bar).child(rows)
     }
 }
 
 #[cfg(test)]
 mod diff_tests {
+    use super::{QuickMatch, diff_marks, match_any_hash};
+
     #[test]
     fn the_places_that_differ_are_marked_and_missing_ones_are_empty() {
-        let m = super::diff_marks("abcd", "abxd");
+        let m = diff_marks("abcd", "abxd");
         assert_eq!(m, vec![(Some('a'), false), (Some('b'), false), (Some('x'), true), (Some('d'), false)]);
-        let short = super::diff_marks("abcd", "ab");
+        let short = diff_marks("abcd", "ab");
         assert_eq!(short, vec![(Some('a'), false), (Some('b'), false), (None, true), (None, true)]);
-        let long = super::diff_marks("ab", "abz");
+        let long = diff_marks("ab", "abz");
         assert_eq!(long, vec![(Some('a'), false), (Some('b'), false), (Some('z'), true)]);
+    }
+
+    #[test]
+    fn quick_verify_auto_detects_algorithm_and_strips_prefix() {
+        let pairs = [
+            ("MD5", "d41d8cd98f00b204e9800998ecf8427e"),
+            ("SHA-256", "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"),
+            ("CRC32", "00000000"),
+        ];
+        assert_eq!(match_any_hash(&pairs, "   "), None);
+        assert_eq!(match_any_hash(&pairs, "sha256:E3B0C44298FC1C149AFBF4C8996FB92427AE41E4649B934CA495991B7852B855"), Some(QuickMatch::Matched("SHA-256")));
+        assert_eq!(match_any_hash(&pairs, "0x00000000"), Some(QuickMatch::Matched("CRC32")));
+        assert_eq!(match_any_hash(&pairs, "ffffffff"), Some(QuickMatch::Mismatch(Some("CRC32"))));
+        assert_eq!(match_any_hash(&pairs, "abc"), Some(QuickMatch::Mismatch(None)));
     }
 }

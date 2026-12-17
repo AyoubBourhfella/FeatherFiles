@@ -219,6 +219,8 @@ pub struct Keys {
     pub win_search: bool,
     /// Resource modes (low, ultra, auto game mode).
     pub resource_mode: (bool, bool, bool),
+    /// Right island telemetry readouts (CPU/RAM, network speed).
+    pub sysmon: (bool, bool),
 }
 
 impl Keys {
@@ -274,6 +276,7 @@ impl Keys {
             icon_shadow: s.dock_icon_shadow,
             win_search: s.dock_win_search,
             resource_mode: (s.low_resource_mode, s.ultra_resource_mode, s.game_mode_auto),
+            sysmon: (s.dock_show_resources, s.dock_show_net_speed),
         }
     }
 }
@@ -410,6 +413,13 @@ pub fn stop_now() -> bool {
     rf_win::single_instance::send_to(APP, "stop")
 }
 
+/// Asks a running dock process to reload its state (e.g. after toggling the administrator helper).
+pub fn reload_if_running() {
+    if !disabled_by_environment() && !crate::background::side_process() && is_running() {
+        let _ = rf_win::single_instance::send_to(APP, "reload");
+    }
+}
+
 /// The start at sign-in, before the app prepares anything of its own: the dock is started first, when the setting is on and none
 /// runs. Until 1.0.10 the dock was started where the app's own start-up was done (`start_if_wanted`), after its window system and
 /// its graphics device: in the log of a sign-in (2026-12-03) the app's first line was at 16:23:41.9 and the dock's at 16:23:43.6,
@@ -518,7 +528,7 @@ mod tests {
     }
 
     fn keys(reserve: bool, city: &str) -> Keys {
-        Keys { reserve, position: crate::settings::DockPosition::Bottom, city: city.into(), weather_location: false, look: [52, 50, 67, 62], magnify: crate::settings::DockMagnify::Full, animations: crate::settings::AnimPref::System, own_start: true, own_control_centre: true, volume_mixer: false, own_calendar: true, own_notifications: true, status: Default::default(), side_tall: false, side_same: true, side_size: 100, tray_compact: false, tray_two_rows: false, show_desktop: false, clock_seconds: false, battery_level: false, labels: false, pins_left: false, apps_left: false, left_centre: None, seasonal: false, hover_previews: true, hyperisland: false, app_menu: true, gap_menu: false, thin_when_maximized: true, compact_when_thin: false, window_titles: false, maximized_backdrop: crate::settings::DockMaximizedBackdrop::Off, backdrop_always: false, start_recommended: true, start_grow: true, size: Default::default(), all_monitors: true, apps_where: crate::settings::DockAppsWhere::All, middle_shape: (false, false, false, String::new()), shell: [false; 5], corner_radius: 24, preview_size: 100, desktop_live_wallpaper: false, cursor_blur: (false, rf_win::cursor_blur::Params::default().opacity, rf_win::cursor_blur::Params::default().length, rf_win::cursor_blur::Params::default().min_speed, rf_win::cursor_blur::Params::default().hide, false), icon_shadow: false, keep_thin_on_hover: false, win_search: true, resource_mode: (false, false, true) }
+        Keys { reserve, position: crate::settings::DockPosition::Bottom, city: city.into(), weather_location: false, look: [52, 50, 67, 62], magnify: crate::settings::DockMagnify::Full, animations: crate::settings::AnimPref::System, own_start: true, own_control_centre: true, volume_mixer: false, own_calendar: true, own_notifications: true, status: Default::default(), side_tall: false, side_same: true, side_size: 100, tray_compact: false, tray_two_rows: false, show_desktop: false, clock_seconds: false, battery_level: false, labels: false, pins_left: false, apps_left: false, left_centre: None, seasonal: false, hover_previews: true, hyperisland: false, app_menu: true, gap_menu: false, thin_when_maximized: true, compact_when_thin: false, window_titles: false, maximized_backdrop: crate::settings::DockMaximizedBackdrop::Off, backdrop_always: false, start_recommended: true, start_grow: true, size: Default::default(), all_monitors: true, apps_where: crate::settings::DockAppsWhere::All, middle_shape: (false, false, false, String::new()), shell: [false; 5], corner_radius: 24, preview_size: 100, desktop_live_wallpaper: false, cursor_blur: (false, rf_win::cursor_blur::Params::default().opacity, rf_win::cursor_blur::Params::default().length, rf_win::cursor_blur::Params::default().min_speed, rf_win::cursor_blur::Params::default().hide, false), icon_shadow: false, keep_thin_on_hover: false, win_search: true, resource_mode: (false, false, true), sysmon: (false, false) }
     }
 
     #[test]

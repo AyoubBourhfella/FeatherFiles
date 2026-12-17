@@ -18,7 +18,7 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DispatchMessageW, GetCursorPos,
-    GetMessageW, GetSystemMetrics, HICON, IMAGE_ICON, LR_DEFAULTCOLOR, LoadImageW, MF_SEPARATOR, MF_STRING, MSG,
+    GetMessageW, GetSystemMetrics, HICON, IMAGE_ICON, LR_DEFAULTCOLOR, LoadImageW, MENU_ITEM_FLAGS, MF_CHECKED, MF_SEPARATOR, MF_STRING, MSG,
     PostMessageW, RegisterClassW, RegisterWindowMessageW, SM_CXSMICON, SM_CYSMICON, SetForegroundWindow,
     TPM_BOTTOMALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WM_APP, WM_CONTEXTMENU,
     WM_LBUTTONDBLCLK, WM_LBUTTONUP, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
@@ -32,6 +32,8 @@ pub enum TrayEvent {
     NewWindow,
     /// "Settings" in its menu.
     Settings,
+    /// Toggle manual Game Mode from the tray menu.
+    ToggleGameMode,
     Quit,
 }
 
@@ -43,6 +45,9 @@ pub struct Labels {
     pub new_window: String,
     /// Empty: no such item.
     pub settings: String,
+    /// Empty: no Game Mode toggle item (e.g., DirectLook).
+    pub game_mode: String,
+    pub game_mode_checked: bool,
     pub quit: String,
 }
 
@@ -267,7 +272,7 @@ fn menu(hwnd: HWND) {
     unsafe {
         let Ok(m) = CreatePopupMenu() else { return };
         let ws = |s: &str| -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect() };
-        let (a, b, c, d) = (ws(&l.open), ws(&l.new_window), ws(&l.quit), ws(&l.settings));
+        let (a, b, c, d, gm) = (ws(&l.open), ws(&l.new_window), ws(&l.quit), ws(&l.settings), ws(&l.game_mode));
         let _ = AppendMenuW(m, MF_STRING, 1, PCWSTR(a.as_ptr()));
         // boş etiket: öğe yok (DirectLook'un menüsünde "Yeni pencere" yok)
         if !l.new_window.is_empty() {
@@ -275,6 +280,10 @@ fn menu(hwnd: HWND) {
         }
         if !l.settings.is_empty() {
             let _ = AppendMenuW(m, MF_STRING, 4, PCWSTR(d.as_ptr()));
+        }
+        if !l.game_mode.is_empty() {
+            let flags = if l.game_mode_checked { MF_STRING | MF_CHECKED } else { MF_STRING | MENU_ITEM_FLAGS(0) };
+            let _ = AppendMenuW(m, flags, 5, PCWSTR(gm.as_ptr()));
         }
         let _ = AppendMenuW(m, MF_SEPARATOR, 0, PCWSTR::null());
         let _ = AppendMenuW(m, MF_STRING, 3, PCWSTR(c.as_ptr()));
@@ -292,6 +301,7 @@ fn menu(hwnd: HWND) {
             2 => fire(TrayEvent::NewWindow),
             3 => fire(TrayEvent::Quit),
             4 => fire(TrayEvent::Settings),
+            5 => fire(TrayEvent::ToggleGameMode),
             _ => {}
         }
     }

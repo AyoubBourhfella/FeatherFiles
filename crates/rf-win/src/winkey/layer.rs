@@ -1546,4 +1546,41 @@ mod tests {
         probe.set(VK_LWIN, false);
         assert_eq!(r.posted(), vec![Posted::StartTap]);
     }
+
+    #[test]
+    fn generic_vk_shift_preserves_win_shift_s_and_never_triggers_search() {
+        use crate::switcher::hook::VK_SHIFT;
+        use crate::winkey::machine::Combo;
+        let probe = Arc::new(crate::winkey::fakes::FakeProbe::default());
+        let mut r = rig_probing(true, true, false, Some(probe.clone()));
+        r.shared.set_search(true);
+
+        // With combos=false, generic VK_SHIFT + Win + S must NOT trigger Search.
+        r.shared.set_combos(false);
+        r.feed.push_raw(VK_SHIFT, 0x2A, 0, true);
+        probe.set(VK_SHIFT, true);
+        r.win_down(VK_LWIN);
+        probe.set(VK_LWIN, true);
+        assert!(!r.feed.push_raw(KEY_S, SCAN_S, 0, true));
+        assert!(!r.feed.push_raw(KEY_S, SCAN_S, 0, false));
+        r.win_up(VK_LWIN);
+        probe.set(VK_LWIN, false);
+        r.feed.push_raw(VK_SHIFT, 0x2A, 0, false);
+        probe.set(VK_SHIFT, false);
+        assert_eq!(r.posted(), vec![]);
+
+        // With combos=true, generic VK_SHIFT + Win + S triggers Snip.
+        r.shared.set_combos(true);
+        r.feed.push_raw(VK_SHIFT, 0x2A, 0, true);
+        probe.set(VK_SHIFT, true);
+        r.win_down(VK_LWIN);
+        probe.set(VK_LWIN, true);
+        assert!(r.feed.push_raw(KEY_S, SCAN_S, 0, true));
+        assert!(r.feed.push_raw(KEY_S, SCAN_S, 0, false));
+        r.win_up(VK_LWIN);
+        probe.set(VK_LWIN, false);
+        r.feed.push_raw(VK_SHIFT, 0x2A, 0, false);
+        probe.set(VK_SHIFT, false);
+        assert_eq!(r.posted(), vec![Posted::WinCombo(Combo::Snip)]);
+    }
 }

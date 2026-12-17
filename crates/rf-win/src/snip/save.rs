@@ -15,11 +15,17 @@ pub struct LocalTime {
     pub second: u16,
 }
 
+/// The file's name with an explicit extension (`"png"`, `"jpg"`, `"webp"`).
+pub fn file_name_with_ext(stem: &str, t: &LocalTime, ext: &str) -> String {
+    let ext = ext.trim_start_matches('.');
+    format!("{stem} {:04}-{:02}-{:02} {:02}{:02}{:02}.{ext}", t.year, t.month, t.day, t.hour, t.minute, t.second)
+}
+
 /// The file's name: `<stem> YYYY-MM-DD HHmmss.png`, for 13 November 2026 at 02:15:30 and the stem "Ekran alıntısı":
 /// `Ekran alıntısı 2026-11-13 021530.png`. The stem is the word for a snip in the interface's language, which the app passes in:
 /// it used to be the Turkish word whatever the language, so an English interface saved "Ekran alıntısı ..." files.
 pub fn file_name(stem: &str, t: &LocalTime) -> String {
-    format!("{stem} {:04}-{:02}-{:02} {:02}{:02}{:02}.png", t.year, t.month, t.day, t.hour, t.minute, t.second)
+    file_name_with_ext(stem, t, "png")
 }
 
 /// The name with " (2)", " (3)" ... before the extension, for the `n`th try (1 is the plain name).
@@ -36,20 +42,19 @@ pub fn numbered(name: &str, n: u32) -> String {
 /// How many names are tried before giving up: two snips in the same second are the only reason for a second try.
 const TRIES: u32 = 200;
 
-/// Writes `png` into `dir` (made if it is missing) under the name for `t`, or the next free one: a second snip within the same second
-/// is `... (2).png`, never an overwrite of the first. Returns the path written. The file is created exclusively, so a name that appears
-/// between the look and the write is skipped, and a write that fails leaves nothing behind.
-pub fn save_png(dir: &Path, png: &[u8], stem: &str, t: &LocalTime) -> std::io::Result<PathBuf> {
-    if png.is_empty() {
+/// Writes encoded image `bytes` into `dir` (made if missing) under `<stem> YYYY-MM-DD HHmmss.<ext>`,
+/// choosing `" (2)"`, `" (3)"` on collisions instead of overwriting.
+pub fn save_bytes(dir: &Path, bytes: &[u8], stem: &str, ext: &str, t: &LocalTime) -> std::io::Result<PathBuf> {
+    if bytes.is_empty() {
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "no picture"));
     }
     std::fs::create_dir_all(dir)?;
-    let base = file_name(stem, t);
+    let base = file_name_with_ext(stem, t, ext);
     for n in 1..=TRIES {
         let path = dir.join(numbered(&base, n));
         match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
             Ok(mut f) => {
-                if let Err(e) = f.write_all(png).and_then(|()| f.flush()) {
+                if let Err(e) = f.write_all(bytes).and_then(|()| f.flush()) {
                     drop(f);
                     let _ = std::fs::remove_file(&path);
                     return Err(e);
@@ -61,6 +66,13 @@ pub fn save_png(dir: &Path, png: &[u8], stem: &str, t: &LocalTime) -> std::io::R
         }
     }
     Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "no free name"))
+}
+
+/// Writes `png` into `dir` (made if it is missing) under the name for `t`, or the next free one: a second snip within the same second
+/// is `... (2).png`, never an overwrite of the first. Returns the path written. The file is created exclusively, so a name that appears
+/// between the look and the write is skipped, and a write that fails leaves nothing behind.
+pub fn save_png(dir: &Path, png: &[u8], stem: &str, t: &LocalTime) -> std::io::Result<PathBuf> {
+    save_bytes(dir, png, stem, "png", t)
 }
 
 /// `Pictures\Screenshots` of the user (the folder Windows' own snips go to). Only the path; it is made by [`save_png`]. Asks the shell
@@ -161,5 +173,16 @@ mod tests {
         let t = local_time();
         assert!((2024..2200).contains(&t.year) && (1..=12).contains(&t.month) && (1..=31).contains(&t.day));
         assert!(t.hour < 24 && t.minute < 60 && t.second < 62);
+    }
+
+    #[test]
+    fn custom_extensions_save_and_number_on_collisions() {
+        let s = Scratch::new("ext");
+        let a = save_bytes(&s.0, b"jpg1", "Screen snip", "jpg", &T).unwrap();
+        let b = save_bytes(&s.0, b"jpg2", "Screen snip", "jpg", &T).unwrap();
+        let c = save_bytes(&s.0, b"webp1", "Screen snip", "webp", &T).unwrap();
+        assert_eq!(a.file_name().unwrap().to_string_lossy(), "Screen snip 2026-11-13 021530.jpg");
+        assert_eq!(b.file_name().unwrap().to_string_lossy(), "Screen snip 2026-11-13 021530 (2).jpg");
+        assert_eq!(c.file_name().unwrap().to_string_lossy(), "Screen snip 2026-11-13 021530.webp");
     }
 }

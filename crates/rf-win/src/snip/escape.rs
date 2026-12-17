@@ -20,11 +20,13 @@ use std::thread::JoinHandle;
 
 use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::Threading::GetCurrentThreadId;
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CONTROL, VK_ESCAPE, VK_LWIN, VK_RWIN};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, MOD_NOREPEAT, RegisterHotKey, UnregisterHotKey, VK_CONTROL, VK_ESCAPE, VK_LWIN, VK_RWIN};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, DispatchMessageW, GetMessageW, KBDLLHOOKSTRUCT, LLKHF_ALTDOWN, MSG, PM_NOREMOVE, PeekMessageW, PostThreadMessageW, SetWindowsHookExW, TranslateMessage,
-    UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    CallNextHookEx, CreateWindowExW, DestroyWindow, DispatchMessageW, GetMessageW, HWND_MESSAGE, KBDLLHOOKSTRUCT, LLKHF_ALTDOWN, MSG, PM_NOREMOVE, PeekMessageW, PostThreadMessageW,
+    SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL, WINDOW_EX_STYLE, WM_HOTKEY, WM_KEYDOWN, WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP, WS_EX_TOOLWINDOW,
+    WS_POPUP,
 };
+use windows::core::w;
 
 /// What the hook does with one Escape event.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -146,6 +148,8 @@ unsafe extern "system" fn hook_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESUL
     unsafe { CallNextHookEx(None, code, wp, lp) }
 }
 
+const ESC_HOTKEY_ID: i32 = 0x5245;
+
 /// The hook's thread. Dropping it takes the hook off.
 pub struct EscapeGrab {
     thread_id: u32,
@@ -153,8 +157,8 @@ pub struct EscapeGrab {
 }
 
 impl EscapeGrab {
-    /// INSTALLS A SYSTEM-WIDE KEYBOARD HOOK for the one key. `None` when it could not be installed (the snip then looks at the keyboard's
-    /// state, and Escape also reaches the program underneath) or when one is already running.
+    /// Grabs plain Escape while the snip overlay is up. Prefers a message-only `RegisterHotKey` (works over elevated windows such as
+    /// Task Manager without a global keyboard hook) and falls back to `WH_KEYBOARD_LL` if another program holds Escape.
     pub fn start() -> Option<EscapeGrab> {
         if ACTIVE.swap(true, Ordering::AcqRel) {
             return None;
@@ -163,6 +167,44 @@ impl EscapeGrab {
         PRESSED.store(false, Ordering::Release);
         let (tx, rx) = std::sync::mpsc::channel::<Option<u32>>();
         let spawned = std::thread::Builder::new().name("rf-snip-esc".into()).spawn(move || {
+            let mut hotkey_hwnd = None;
+            if let Ok(hwnd) = unsafe {
+                CreateWindowExW(WINDOW_EX_STYLE(WS_EX_TOOLWINDOW.0), w!("STATIC"), w!("rf-snip-esc"), WS_POPUP, 0, 0, 0, 0, Some(HWND_MESSAGE), None, None, None)
+            } {
+                if unsafe { RegisterHotKey(Some(hwnd), ESC_HOTKEY_ID, MOD_NOREPEAT, u32::from(VK_ESCAPE.0)) }.is_ok() {
+                    hotkey_hwnd = Some(hwnd);
+                } else {
+                    unsafe {
+                        let _ = DestroyWindow(hwnd);
+                    }
+                }
+            }
+            if let Some(hwnd) = hotkey_hwnd {
+                // No low-level hook needed: win32k delivers WM_HOTKEY even over elevated windows.
+                *STATE.lock().unwrap_or_else(|p| p.into_inner()) = None;
+                let mut probe = MSG::default();
+                unsafe {
+                    let _ = PeekMessageW(&mut probe, None, 0, 0, PM_NOREMOVE);
+                }
+                let _ = tx.send(Some(unsafe { GetCurrentThreadId() }));
+                let mut msg = MSG::default();
+                while unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 > 0 {
+                    if msg.message == WM_HOTKEY && msg.wParam.0 as i32 == ESC_HOTKEY_ID {
+                        PRESSED.store(true, Ordering::Release);
+                        continue;
+                    }
+                    unsafe {
+                        let _ = TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
+                    }
+                }
+                unsafe {
+                    let _ = UnregisterHotKey(Some(hwnd), ESC_HOTKEY_ID);
+                    let _ = DestroyWindow(hwnd);
+                }
+                return;
+            }
+
             // (a hook that answers late holds up the keys of every hook after it in the chain, the key layer's too)
             crate::switcher::hook::hook_thread_priority();
             let hook = unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(hook_proc), None, 0) };

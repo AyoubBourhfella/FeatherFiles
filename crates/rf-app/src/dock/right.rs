@@ -69,6 +69,14 @@ pub struct RightIsland {
     ime_icons: std::collections::HashMap<String, Option<std::sync::Arc<RenderImage>>>,
     /// A part of a wheel notch turned over the volume symbol and not used yet (a touchpad turns in small parts).
     vol_rest: f32,
+    /// Last sampled system telemetry (CPU/RAM and network speeds), only populated while shown and not fullscreen.
+    sysmon_sample: rf_win::dock::sysmon::SysMonSample,
+    /// Background sampler task; `None` whenever both telemetry settings are off or on secondary monitors.
+    sysmon_task: Option<Task<()>>,
+    /// Settings tuple `(dock_show_resources, dock_show_net_speed)` used to start/stop `sysmon_task`.
+    sysmon_flags: (bool, bool),
+    /// Tracks whether fullscreen suppression was active on the previous tick so hiding shrinks immediately.
+    sysmon_paused_last: bool,
 }
 
 /// A button held on one of the island's own buttons, from the press to the release.
@@ -126,7 +134,8 @@ impl RightIsland {
                     if this.update(cx, |me, cx| me.set_drives(drives, cx)).is_err() {
                         break;
                     }
-                    cx.background_executor().timer(DRIVES_EVERY).await;
+                    let wait = if crate::settings::low_resource_mode() { Duration::from_secs(10) } else { DRIVES_EVERY };
+                    cx.background_executor().timer(wait).await;
                 }
             })
             .detach();
@@ -150,7 +159,12 @@ impl RightIsland {
                                 if !same || began.elapsed() >= LANG_ROUND {
                                     return now;
                                 }
-                                timers.timer(if now.shown() { LANG_EVERY } else { LANG_IDLE }).await;
+                                let every = if now.shown() {
+                                    if crate::settings::ultra_resource_mode() { Duration::from_millis(700) } else { LANG_EVERY }
+                                } else {
+                                    LANG_IDLE
+                                };
+                                timers.timer(every).await;
                             }
                         })
                         .await;
@@ -160,9 +174,30 @@ impl RightIsland {
             })
             .detach();
         }
-        let mut island = RightIsland { glass, mon, content, lines, seconds: clock_seconds_on(cx), clock_task: None, reported, tray_extra: 0.0, focus: None, drives_read: false, status_press: None, lang: Default::default(), vol_rest: 0.0, tip_on: None, ime_icons: Default::default() };
+        let mut island = RightIsland {
+            glass,
+            mon,
+            content,
+            lines,
+            seconds: clock_seconds_on(cx),
+            clock_task: None,
+            reported,
+            tray_extra: 0.0,
+            focus: None,
+            drives_read: false,
+            status_press: None,
+            lang: Default::default(),
+            vol_rest: 0.0,
+            tip_on: None,
+            ime_icons: Default::default(),
+            sysmon_sample: Default::default(),
+            sysmon_task: None,
+            sysmon_flags: (false, false),
+            sysmon_paused_last: false,
+        };
         cx.observe_global::<super::sysstate::SysState>(|_, cx| cx.notify()).detach();
         island.start_clock(cx);
+        island.sync_sysmon_task(cx);
         island
     }
 
@@ -181,7 +216,7 @@ impl RightIsland {
         }));
     }
 
-    /// The settings were read again: the seconds may have been switched on or off.
+    /// The settings were read again: the seconds or telemetry toggles may have been switched on or off.
     pub fn clock_setting_changed(&mut self, cx: &mut Context<Self>) {
         let seconds = clock_seconds_on(cx);
         if seconds != self.seconds {
@@ -189,6 +224,115 @@ impl RightIsland {
             self.start_clock(cx);
             self.refresh_clock(cx);
         }
+        self.sync_sysmon_task(cx);
+    }
+
+    fn sysmon_dims(&self, cx: &App) -> (f32, f32) {
+        if !self.mon.is_home() || super::host::vertical(cx) {
+            return (0.0, 0.0);
+        }
+        let (res, net) = sysmon_settings(cx);
+        let has_gpu = self.sysmon_sample.gpu_pct.is_some();
+        let paused = sysmon_paused(self.mon, cx);
+        (plan::sysmon_box_width(res, has_gpu, net, paused), plan::sysmon_extra_width(res, has_gpu, net, paused))
+    }
+
+    /// Starts or stops the background CPU/RAM/network sampler according to settings.
+    /// Pauses Win32 sampling and clears delta history whenever a fullscreen app or Game Mode is active.
+    fn sync_sysmon_task(&mut self, cx: &mut Context<Self>) {
+        if !self.mon.is_home() {
+            return;
+        }
+        let flags = sysmon_settings(cx);
+        if !flags.0 && !flags.1 {
+            let had = self.sysmon_flags.0 || self.sysmon_flags.1 || self.sysmon_task.is_some();
+            self.sysmon_task = None;
+            self.sysmon_sample = Default::default();
+            self.sysmon_flags = (false, false);
+            self.sysmon_paused_last = false;
+            if had {
+                let w = self.wanted_width(cx);
+                if (w - self.reported).abs() > 0.5 {
+                    self.reported = w;
+                    super::host::set_width(self.mon, Kind::Right, w, cx);
+                }
+                cx.notify();
+            }
+            return;
+        }
+        if flags == self.sysmon_flags && self.sysmon_task.is_some() {
+            return;
+        }
+        self.sysmon_flags = flags;
+        let mon = self.mon;
+        let sampler = std::sync::Arc::new(std::sync::Mutex::new(rf_win::dock::sysmon::Sampler::new()));
+        self.sysmon_task = Some(cx.spawn(async move |this, cx| {
+            let mut first = true;
+            loop {
+                let Ok((want_res, want_net, paused, low_res)) = this.update(cx, |_, cx| {
+                    let (res, net) = sysmon_settings(cx);
+                    let paused = sysmon_paused(mon, cx);
+                    let low = crate::settings::low_resource_mode() || crate::settings::ultra_resource_mode();
+                    (res, net, paused, low)
+                }) else {
+                    break;
+                };
+                if !want_res && !want_net {
+                    break;
+                }
+                if paused {
+                    if let Ok(mut s) = sampler.lock() {
+                        s.reset();
+                    }
+                    let _ = this.update(cx, |me, cx| {
+                        if !me.sysmon_paused_last {
+                            me.sysmon_paused_last = true;
+                            let w = me.wanted_width(cx);
+                            if (w - me.reported).abs() > 0.5 {
+                                me.reported = w;
+                                super::host::set_width(me.mon, Kind::Right, w, cx);
+                            }
+                            cx.notify();
+                        }
+                    });
+                } else {
+                    let sampler_bg = sampler.clone();
+                    let sample = cx
+                        .background_executor()
+                        .spawn(async move {
+                            if let Ok(mut s) = sampler_bg.lock() {
+                                s.sample(want_res, want_net)
+                            } else {
+                                rf_win::dock::sysmon::SysMonSample::default()
+                            }
+                        })
+                        .await;
+                    let Ok(()) = this.update(cx, |me, cx| {
+                        me.sysmon_sample = sample;
+                        me.sysmon_paused_last = false;
+                        let w = me.wanted_width(cx);
+                        if (w - me.reported).abs() > 0.5 {
+                            me.reported = w;
+                            super::host::set_width(me.mon, Kind::Right, w, cx);
+                        }
+                        cx.notify();
+                    }) else {
+                        break;
+                    };
+                }
+                let wait_ms = if paused {
+                    1500
+                } else if first {
+                    first = false;
+                    450
+                } else if low_res {
+                    2000
+                } else {
+                    1000
+                };
+                cx.background_executor().timer(Duration::from_millis(wait_ms)).await;
+            }
+        }));
     }
 
     /// The input language was read: the button follows it. A reading without a window in front keeps the name that was shown.
@@ -320,7 +464,8 @@ impl RightIsland {
         let glass = rf_win::dock::layout::edge_axes(super::host::current_glass_rect_on(self.mon, Kind::Right, cx)?, super::host::dock_edge(cx));
         let unit = super::host::side_unit_on(self.mon, cx)?;
         let u = |v: f32| rf_win::dock::layout::px(v, unit);
-        Some((glass.left + u(plan::SIDE_PAD + self.tray_extra), u(plan::BUTTON + plan::RIGHT_GAP), u(plan::BUTTON), glass))
+        let (_, sysmon_extra) = self.sysmon_dims(cx);
+        Some((glass.left + u(plan::SIDE_PAD + self.tray_extra + sysmon_extra), u(plan::BUTTON + plan::RIGHT_GAP), u(plan::BUTTON), glass))
     }
 
     /// Where the pointer at `cursor` would put a dragged button: `None` when it is away from the island (more than the island's
@@ -426,7 +571,8 @@ impl RightIsland {
             return 2.0 * plan::SIDE_PAD + status + clock + self.tray_extra + if self.content.bell { plan::RIGHT_GAP + plan::BUTTON } else { 0.0 } + if self.mon.is_home() && show_desktop_on(cx) { plan::SHOW_DESKTOP_EXTRA } else { 0.0 };
         }
         if self.mon.is_home() {
-            plan::right_width_for(&self.lines, self.status_buttons(cx).len()) + self.tray_extra + if show_desktop_on(cx) { plan::SHOW_DESKTOP_EXTRA } else { 0.0 }
+            let (_, sysmon_extra) = self.sysmon_dims(cx);
+            plan::right_width_for(&self.lines, self.status_buttons(cx).len()) + self.tray_extra + sysmon_extra + if show_desktop_on(cx) { plan::SHOW_DESKTOP_EXTRA } else { 0.0 }
         } else {
             plan::right_width_secondary(plan::clock_width(&self.lines), self.content.bell)
         }
@@ -586,14 +732,16 @@ impl RightIsland {
         let visible = shape.map_or(0, |s| s.visible);
         let has_chevron = shape.is_some_and(|s| s.chevron);
         let buttons = self.status_buttons(cx);
-        classify_home_hit(hit, visible, has_chevron, &buttons, for_menu)
+        let (_, sysmon_extra) = self.sysmon_dims(cx);
+        classify_home_hit(hit, visible, has_chevron, sysmon_extra > 0.0, &buttons, for_menu)
     }
 
     /// The boxes of the island's controls, dock units from its glass's top left corner (`empty.rs`).
     fn controls(&self, cx: &App) -> Vec<[f32; 4]> {
         let clock_width = if super::host::vertical(cx) { self.vertical_clock_h(cx) } else { plan::clock_width(&self.lines) };
         if self.mon.is_home() {
-            let mut c = super::empty::right_controls(clock_width, super::tray_strip::shape(cx), self.tray_extra, self.status_buttons(cx).len());
+            let (sysmon_box, sysmon_extra) = self.sysmon_dims(cx);
+            let mut c = super::empty::right_controls_with_extra(clock_width, super::tray_strip::shape(cx), self.tray_extra, sysmon_box, sysmon_extra, self.status_buttons(cx).len());
             // the "Show desktop" strip after the bell (the last box), the island's full height
             if show_desktop_on(cx)
                 && let Some(bell) = c.last().copied()
@@ -634,8 +782,9 @@ impl RightIsland {
         let clock_w = if super::host::vertical(cx) { self.vertical_clock_h(cx) } else { plan::clock_width(&self.lines) };
         let (controls, first_button) = if self.mon.is_home() {
             let shape = super::tray_strip::shape(cx);
-            let cells = shape.map_or(0, |s| s.visible + usize::from(s.chevron));
-            (super::empty::right_controls(clock_w, shape, self.tray_extra, self.status_buttons(cx).len()), cells)
+            let (sysmon_box, sysmon_extra) = self.sysmon_dims(cx);
+            let cells = shape.map_or(0, |s| s.visible + usize::from(s.chevron)) + usize::from(sysmon_extra > 0.0);
+            (super::empty::right_controls_with_extra(clock_w, shape, self.tray_extra, sysmon_box, sysmon_extra, self.status_buttons(cx).len()), cells)
         } else {
             (super::empty::right_controls_secondary(clock_w, self.content.bell), 0)
         };
@@ -882,6 +1031,14 @@ pub fn clock_seconds_on(cx: &App) -> bool {
 /// The setting "Masaüstünü göster şeridi" (issue 127).
 fn show_desktop_on(cx: &App) -> bool {
     cx.try_global::<crate::settings::Settings>().is_some_and(|s| s.dock_show_desktop)
+}
+
+fn sysmon_settings(cx: &App) -> (bool, bool) {
+    cx.try_global::<crate::settings::Settings>().map_or((false, false), |s| (s.dock_show_resources, s.dock_show_net_speed))
+}
+
+fn sysmon_paused(mon: MonId, cx: &App) -> bool {
+    super::host::any_fullscreen(cx) || super::host::is_fullscreen_on(mon, cx) || crate::settings::game_mode_active()
 }
 
 /// The "Show desktop" strip: a thin bar with a hairline on its left, as at the end of Windows' taskbar. A click minimizes every window
@@ -1184,6 +1341,81 @@ impl Render for RightIsland {
 
         // the other programs' tray icons, with a thin separator after them (nothing at all without a tray source); the primary monitor's
         let tray = if home { super::tray_strip::strip_element(pal, cx) } else { None };
+        let (sysmon_box_w, sysmon_extra) = self.sysmon_dims(cx);
+        let (want_res, want_net) = sysmon_settings(cx);
+        let sysmon = (home && !vertical && sysmon_extra > 0.0 && sysmon_box_w > 0.0).then(|| {
+            let sample = self.sysmon_sample;
+            let txt = pal.text().hsla();
+            let sub = pal.text_secondary().hsla();
+            let cpu_line = match sample.cpu_pct {
+                Some(v) => format!("CPU {:.0}%", v),
+                None => "CPU --%".to_string(),
+            };
+            let ram_line = match sample.ram_pct {
+                Some(v) => format!("RAM {:.0}%", v),
+                None => "RAM --%".to_string(),
+            };
+            let gpu_line = sample.gpu_pct.filter(|_| want_res).map(|v| format!("{v:.0}%"));
+            let down_line = format!("↓ {}", rf_win::dock::sysmon::format_speed(sample.down_bps));
+            let up_line = format!("↑ {}", rf_win::dock::sysmon::format_speed(sample.up_bps));
+            h_flex()
+                .items_center()
+                .flex_shrink_0()
+                .child(
+                    h_flex()
+                        .id("dock-sysmon")
+                        .w(px(sysmon_box_w * k))
+                        .h(px(plan::CLOCK_H * k))
+                        .gap(px(plan::SYSMON_GAP * k))
+                        .items_center()
+                        .rounded(px(4. * k))
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(hover))
+                        .active(move |s| s.bg(pressed))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .on_click(|_, _, _| super::actions::open_task_manager())
+                        .when(want_res, |d| {
+                            d.child(
+                                v_flex()
+                                    .w(px(plan::SYSMON_RES_W * k))
+                                    .justify_center()
+                                    .overflow_hidden()
+                                    .child(div().text_size(px(10.5 * k)).line_height(px(13. * k)).text_color(txt).whitespace_nowrap().child(cpu_line))
+                                    .child(div().text_size(px(10.5 * k)).line_height(px(13. * k)).text_color(sub).whitespace_nowrap().child(ram_line)),
+                            )
+                        })
+                        .when_some(gpu_line, |d, gl| {
+                            d.child(
+                                v_flex()
+                                    .w(px(plan::SYSMON_GPU_W * k))
+                                    .justify_center()
+                                    .overflow_hidden()
+                                    .child(div().text_size(px(10.5 * k)).line_height(px(13. * k)).text_color(sub).whitespace_nowrap().child("GPU"))
+                                    .child(div().text_size(px(10.5 * k)).line_height(px(13. * k)).text_color(txt).whitespace_nowrap().child(gl)),
+                            )
+                        })
+                        .when(want_net, |d| {
+                            d.child(
+                                v_flex()
+                                    .w(px(plan::SYSMON_NET_W * k))
+                                    .justify_center()
+                                    .overflow_hidden()
+                                    .child(div().text_size(px(10.5 * k)).line_height(px(13. * k)).text_color(txt).whitespace_nowrap().child(down_line))
+                                    .child(div().text_size(px(10.5 * k)).line_height(px(13. * k)).text_color(sub).whitespace_nowrap().child(up_line)),
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .ml(px(plan::RIGHT_SEP_GAP * k))
+                        .mr(px(plan::RIGHT_SEP_GAP * k))
+                        .w(px(rf_win::dock::layout::SEPARATOR_WIDTH * k))
+                        .h(px(plan::RIGHT_SEP_HEIGHT * k))
+                        .bg(pal.separator().hsla()),
+                )
+        });
 
         // (keys are listened to, and focus tracked, only while a strip is drawn)
         let focus = tray.is_some().then(|| self.focus.get_or_insert_with(|| cx.focus_handle()).clone());
@@ -1210,6 +1442,7 @@ impl Render for RightIsland {
                 .when(!vertical, |d| d.px(px(plan::SIDE_PAD * k))).when(vertical, |d| d.flex_col().py(px(plan::SIDE_PAD * k)))
                 .items_center()
                 .children(tray)
+                .children(sysmon)
                 // the island's own buttons (`status_row` above), then the separator
                 .children(status_row)
                 .when(!buttons.is_empty(), |d| {
@@ -1242,9 +1475,9 @@ impl Render for RightIsland {
 /// Classifies a hit control index on the home right island into its menu spot.
 /// The tray overflow chevron opens the full glass menu on right-click (`for_menu = true`) since it has no right-click action of its
 /// own, while returning `None` for left double-clicks (`for_menu = false`) so rapidly toggling the overflow panel never triggers Show desktop.
-fn classify_home_hit(hit: usize, visible_tray: usize, has_chevron: bool, buttons: &[Status], for_menu: bool) -> Option<super::island_menu::Spot> {
+fn classify_home_hit(hit: usize, visible_tray: usize, has_chevron: bool, has_sysmon: bool, buttons: &[Status], for_menu: bool) -> Option<super::island_menu::Spot> {
     use super::island_menu::Spot;
-    let cells = visible_tray + usize::from(has_chevron);
+    let cells = visible_tray + usize::from(has_chevron) + usize::from(has_sysmon);
     match hit.checked_sub(cells) {
         None => (for_menu && has_chevron && hit == visible_tray).then_some(Spot::Glass),
         Some(i) if i < buttons.len() => Some(Spot::Status(buttons[i])),
@@ -1273,15 +1506,18 @@ mod tests {
         use super::super::island_menu::Spot;
         let buttons = [Status::Network, Status::Volume];
         // 2 visible tray icons (indices 0, 1) + chevron (index 2)
-        assert_eq!(super::classify_home_hit(0, 2, true, &buttons, true), None, "tray icon keeps its own app menu");
-        assert_eq!(super::classify_home_hit(1, 2, true, &buttons, true), None, "tray icon keeps its own app menu");
-        assert_eq!(super::classify_home_hit(2, 2, true, &buttons, true), Some(Spot::Glass), "chevron right-click opens full dock menu");
-        assert_eq!(super::classify_home_hit(2, 2, true, &buttons, false), None, "chevron double-click must not toggle show desktop");
-        assert_eq!(super::classify_home_hit(3, 2, true, &buttons, true), Some(Spot::Status(Status::Network)));
-        assert_eq!(super::classify_home_hit(4, 2, true, &buttons, true), Some(Spot::Status(Status::Volume)));
-        assert_eq!(super::classify_home_hit(5, 2, true, &buttons, true), Some(Spot::Clock));
-        assert_eq!(super::classify_home_hit(6, 2, true, &buttons, true), Some(Spot::Bell));
-        assert_eq!(super::classify_home_hit(7, 2, true, &buttons, true), Some(Spot::Glass), "show desktop strip");
+        assert_eq!(super::classify_home_hit(0, 2, true, false, &buttons, true), None, "tray icon keeps its own app menu");
+        assert_eq!(super::classify_home_hit(1, 2, true, false, &buttons, true), None, "tray icon keeps its own app menu");
+        assert_eq!(super::classify_home_hit(2, 2, true, false, &buttons, true), Some(Spot::Glass), "chevron right-click opens full dock menu");
+        assert_eq!(super::classify_home_hit(2, 2, true, false, &buttons, false), None, "chevron double-click must not toggle show desktop");
+        assert_eq!(super::classify_home_hit(3, 2, true, false, &buttons, true), Some(Spot::Status(Status::Network)));
+        assert_eq!(super::classify_home_hit(4, 2, true, false, &buttons, true), Some(Spot::Status(Status::Volume)));
+        assert_eq!(super::classify_home_hit(5, 2, true, false, &buttons, true), Some(Spot::Clock));
+        assert_eq!(super::classify_home_hit(6, 2, true, false, &buttons, true), Some(Spot::Bell));
+        assert_eq!(super::classify_home_hit(7, 2, true, false, &buttons, true), Some(Spot::Glass), "show desktop strip");
+        // With sysmon visible (index 3), status buttons shift to 4, 5
+        assert_eq!(super::classify_home_hit(3, 2, true, true, &buttons, false), None, "sysmon click does not trigger show desktop");
+        assert_eq!(super::classify_home_hit(4, 2, true, true, &buttons, true), Some(Spot::Status(Status::Network)));
     }
 
     #[test]

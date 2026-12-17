@@ -18,6 +18,7 @@ use super::plan::{self, Headline, Outcome, TextRead};
 use crate::dock::look::Palette;
 use crate::dock::panel_parts::Look;
 use crate::glass_watch::{self, PopupGlass};
+use crate::settings::Settings;
 use crate::t;
 
 pub struct NoticeView {
@@ -180,12 +181,20 @@ impl NoticeView {
         .detach();
     }
 
-    /// `Kaydet`: the PNG is written on a thread of its own.
+    /// `Kaydet`: the picture is written on a thread of its own in the configured format & folder.
     fn save(&mut self, cx: &mut Context<Self>) {
         let Some(png) = self.png.clone() else { return };
         if self.saving {
             return;
         }
+        let (fmt, custom_dir) = cx
+            .try_global::<Settings>()
+            .map_or((rf_win::snip::encode::FileFormat::Png, None), |s| {
+                (
+                    s.snip_format.to_win(),
+                    (!s.snip_save_dir.trim().is_empty()).then(|| std::path::PathBuf::from(s.snip_save_dir.trim())),
+                )
+            });
         self.saving = true;
         cx.notify();
         // The write counts as work of the process from here to its end, whatever becomes of this window: a `--snip` process whose notice
@@ -193,7 +202,7 @@ impl NoticeView {
         super::work_begin();
         let (tx, rx) = futures::channel::oneshot::channel();
         let spawned = std::thread::Builder::new().name("rf-snip-save".into()).spawn(move || {
-            let _ = tx.send(finish::save_now(&png));
+            let _ = tx.send(finish::save_now(&png, fmt, custom_dir.as_deref()));
         });
         if spawned.is_err() {
             self.saving = false;
@@ -229,6 +238,7 @@ impl Render for NoticeView {
         let good = !matches!(headline, Headline::NotCopied | Headline::Failed) && !matches!(self.text, Some(TextRead::NoLanguage | TextRead::Failed));
         let offer = plan::offers_save(&self.outcome) && !self.saving;
         let offer_text = plan::offers_text(&self.outcome, self.text.as_ref()) && !self.saving;
+        let has_pic = self.png.is_some() && !self.saving;
         let mark = if good { L::Check } else { L::X };
         h_flex()
             .id("snip-notice")
@@ -292,6 +302,56 @@ impl Render for NoticeView {
                         .text_size(px(13.))
                         .child(t!("Kaydet"))
                         .on_click(cx.listener(|this, _, _, cx| this.save(cx))),
+                )
+            })
+            .when(has_pic, |d| {
+                d.child(
+                    div()
+                        .id("snip-annotate")
+                        .size(px(30.))
+                        .flex()
+                        .flex_shrink_0()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(7.))
+                        .bg(look.pal.field_fill().hsla())
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(hover))
+                        .active(move |s| s.bg(pressed))
+                        .tooltip(|w, cx| gpui_kit::component::tooltip::Tooltip::new(t!("Düzenle")).build(w, cx))
+                        .child(Icon::new(L::Pencil).size(px(14.)))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if let Some(png) = this.png.clone() {
+                                cx.defer(move |cx| {
+                                    super::annotate::open(png, cx);
+                                    super::close_notice(cx);
+                                });
+                            }
+                        })),
+                )
+                .child(
+                    div()
+                        .id("snip-pin")
+                        .size(px(30.))
+                        .flex()
+                        .flex_shrink_0()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(7.))
+                        .bg(look.pal.field_fill().hsla())
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(hover))
+                        .active(move |s| s.bg(pressed))
+                        .tooltip(|w, cx| gpui_kit::component::tooltip::Tooltip::new(t!("Sabitle")).build(w, cx))
+                        .child(Icon::new(L::Pin).size(px(14.)))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if let Some(png) = this.png.clone() {
+                                cx.defer(move |cx| {
+                                    super::pin::open(png, cx);
+                                    super::close_notice(cx);
+                                });
+                            }
+                        })),
                 )
             })
             .child(
