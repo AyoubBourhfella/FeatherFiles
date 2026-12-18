@@ -90,6 +90,8 @@ struct Shared<'a> {
     /// Folders whose name a link held in `dest`, and the free name each is made under (see `crate::unlinked`); one lock for all the
     /// writers, so two of them never pick different names for one folder.
     relinked: Mutex<std::collections::HashMap<std::path::PathBuf, std::path::PathBuf>>,
+    /// Set once a directory or output file is about to be created on disk (gates safe fallback to `zip::ZipArchive`).
+    wrote_any: Option<&'a AtomicBool>,
 }
 
 /// One extraction thread's output: writes its members straight to their final files.
@@ -208,24 +210,34 @@ impl rarchive::Sink for DiskSink<'_> {
         };
         let wanted = self.sh.dest.join(&rel);
         if e.is_dir {
-            std::fs::create_dir_all(&wanted)
+            if let Some(w) = self.sh.wrote_any {
+                w.store(true, Ordering::Release);
+            }
+            crate::retry_transient_io(|| std::fs::create_dir_all(&wanted))
                 .map_err(|x| self.fail(anyhow::Error::new(x).context(crate::tr::tr("Klasör oluşturulamadı: {path}").replace("{path}", &wanted.display().to_string()))))?;
             self.sh.stats.lock().unwrap().dirs += 1;
             return Ok(false);
         }
+        if let Some(w) = self.sh.wrote_any {
+            w.store(true, Ordering::Release);
+        }
         if let Some(parent) = wanted.parent() {
-            std::fs::create_dir_all(parent)
+            crate::retry_transient_io(|| std::fs::create_dir_all(parent))
                 .map_err(|x| self.fail(anyhow::Error::new(x).context(crate::tr::tr("Klasör oluşturulamadı: {path}").replace("{path}", &parent.display().to_string()))))?;
         }
         // Never overwrite: pick a free name; create_new closes the race window (other
         // threads may be creating files in the same folder).
         let mut target = super::unique_path(&wanted, true);
         let file = loop {
-            match std::fs::OpenOptions::new().write(true).create_new(true).open(&target) {
+            match crate::retry_transient_io(|| std::fs::OpenOptions::new().write(true).create_new(true).open(&target)) {
                 Ok(f) => break f,
                 // (every free name taken: the same one again would loop for ever, a private security report)
-                Err(x) if x.kind() == io::ErrorKind::AlreadyExists && super::unique_path(&wanted, true) != target => {
-                    target = super::unique_path(&wanted, true)
+                Err(x) if x.kind() == io::ErrorKind::AlreadyExists => {
+                    let next = super::unique_path(&wanted, true);
+                    if next == target {
+                        return Err(self.fail(anyhow::Error::new(x).context(crate::tr::tr("Dosya oluşturulamadı: {path}").replace("{path}", &target.display().to_string()))));
+                    }
+                    target = next;
                 }
                 Err(x) => {
                     return Err(self.fail(anyhow::Error::new(x).context(crate::tr::tr("Dosya oluşturulamadı: {path}").replace("{path}", &target.display().to_string()))));
@@ -294,6 +306,7 @@ pub(crate) fn extract(
     a: rarchive::Archive,
     dest: &Path,
     only: &crate::Only,
+    wrote_any: Option<&AtomicBool>,
     progress: &mut dyn FnMut(Progress),
     cancelled: &dyn Fn() -> bool,
 ) -> Result<ExtractStats> {
@@ -305,7 +318,8 @@ pub(crate) fn extract(
             total += e.size;
         }
     }
-    std::fs::create_dir_all(dest).with_context(|| crate::tr::tr("Klasör oluşturulamadı: {path}").replace("{path}", &dest.display().to_string()))?;
+    crate::retry_transient_io(|| std::fs::create_dir_all(dest))
+        .with_context(|| crate::tr::tr("Klasör oluşturulamadı: {path}").replace("{path}", &dest.display().to_string()))?;
     let sh = Shared {
         dest,
         only,
@@ -317,16 +331,18 @@ pub(crate) fn extract(
         current: Mutex::new(String::new()),
         error: Mutex::new(None),
         relinked: Mutex::new(std::collections::HashMap::new()),
+        wrote_any,
     };
     let report = |progress: &mut dyn FnMut(Progress), sh: &Shared| {
         let current = sh.current.lock().unwrap().clone();
         progress(Progress { done_bytes: sh.done.load(Ordering::Relaxed), total_bytes: total, current });
     };
+    let n_threads = if a.entries().len() <= 4 || total <= (1 << 20) { 1 } else { rarchive::threads() };
     let result = std::thread::scope(|s| {
         let (tx, rx) = std::sync::mpsc::channel();
         let (a, sh) = (&a, &sh);
         s.spawn(move || {
-            let r = a.extract_parallel(rarchive::threads(), || DiskSink { sh, open: None });
+            let r = a.extract_parallel(n_threads, || DiskSink { sh, open: None });
             let _ = tx.send(r);
         });
         loop {

@@ -124,13 +124,35 @@ impl DesktopView {
                         .extension()
                         .is_some_and(|e| e.eq_ignore_ascii_case("lnk") || e.eq_ignore_ascii_case("exe"))
             });
-        let ctx = ItemCtx { read_only: self.read_only(), bin_full, bin_locked: self.is_scratch(), compress: cx.global::<crate::settings::Settings>().menu.compress, dock_pin };
+        // the shell's own commands for the selection: one origin only (they must share a parent folder)
+        let first = ids.first().and_then(|i| self.item(i)).cloned();
+        let paths = self.paths_of(&ids);
+        // (a scratch desktop's Recycle Bin is the real one: Windows' own menu for it, with its Empty command, is not offered there)
+        let target = match first.filter(|_| !self.read_only()) {
+            Some(it) if it.is_virtual() && self.is_scratch() => None,
+            Some(it) if it.is_virtual() => single.then(|| ShellTarget::One(PathBuf::from(it.id.as_str()))),
+            Some(it) if user_only || ids.iter().all(|i| self.item(i).is_some_and(|x| x.origin == it.origin)) => match paths.len() {
+                0 => None,
+                1 => Some(ShellTarget::One(paths[0].clone())),
+                _ => Some(ShellTarget::Items(paths.clone())),
+            },
+            _ => None,
+        };
+        let shift = crate::ctx_menu::shift_down();
+        let menu_set = &cx.global::<crate::settings::Settings>().menu;
+        if let Some(t) = &target
+            && ((shift && menu_set.shift_classic) || menu_set.always_classic)
+        {
+            self.show_native_shell_menu(t.clone(), shift, cx);
+            return;
+        }
+        let ctx = ItemCtx { read_only: self.read_only(), bin_full, bin_locked: self.is_scratch(), compress: menu_set.compress, dock_pin };
         let items: Vec<Item> = item_menu(&kinds, ctx)
             .into_iter()
             .map(|row| match row {
                 Row::Sep => Item::Separator,
                 Row::More => Item::Sub { hint: None, mnemonic: None, label: t!("Diğer seçenekleri göster").into(), icon: icon(L::Ellipsis), items: Sub::Pending { key: "more", fallback: None }, click: None },
-                Row::Cmd(cmd, enabled) => item_of(&me, cmd, &self.paths_of(&ids), cx).enabled(enabled),
+                Row::Cmd(cmd, enabled) => item_of(&me, cmd, &paths, cx).enabled(enabled),
             })
             .collect();
         let q = item_quick(&kinds, ctx);
@@ -142,24 +164,16 @@ impl DesktopView {
         ];
         let view = fluent_menu::show_on_glass(Menu { quick, items }, window.mouse_position(), window, cx);
 
-        // the shell's own commands for the selection: one origin only (they must share a parent folder)
-        let first = ids.first().and_then(|i| self.item(i)).cloned();
-        // (a scratch desktop's Recycle Bin is the real one: Windows' own menu for it, with its Empty command, is not offered there)
-        let target = match first.filter(|_| !self.read_only()) {
-            Some(it) if it.is_virtual() && self.is_scratch() => None,
-            Some(it) if it.is_virtual() => single.then(|| ShellTarget::One(PathBuf::from(it.id.as_str()))),
-            Some(it) if user_only || ids.iter().all(|i| self.item(i).is_some_and(|x| x.origin == it.origin)) => {
-                let paths = self.paths_of(&ids);
-                match paths.len() {
-                    0 => None,
-                    1 => Some(ShellTarget::One(paths[0].clone())),
-                    _ => Some(ShellTarget::Items(paths)),
-                }
-            }
-            _ => None,
-        };
         match target {
-            Some(t) => self.load_shell(view.downgrade(), t, false, Vec::new(), cx),
+            Some(t) => {
+                let pkg_items = if first_is_virtual(self, &ids) { Vec::new() } else { paths.clone() };
+                let names = pkg_items
+                    .first()
+                    .and_then(|p| p.parent())
+                    .map(|d| crate::ctx_menu::variable_names(&pkg_items, d))
+                    .unwrap_or_default();
+                self.load_shell(view.downgrade(), t, false, false, shift, pkg_items, names, Vec::new(), cx);
+            }
             None => {
                 let none = self.shell_items_off();
                 view.update(cx, |m, cx| m.set_pending("more", none, cx));
@@ -258,11 +272,26 @@ impl DesktopView {
                 .enabled(enabled),
             })
             .collect();
+        let desktop_bg = !self.is_scratch();
+        let target_dir = self.backend.as_ref().and_then(|b| b.target_dir()).filter(|_| !read_only);
+        let shift = crate::ctx_menu::shift_down();
+        let menu_set = &cx.global::<crate::settings::Settings>().menu;
+        if let Some(dir) = &target_dir
+            && ((shift && menu_set.shift_classic) || menu_set.always_classic)
+        {
+            let target = if desktop_bg { ShellTarget::DesktopBackground(dir.clone()) } else { ShellTarget::Background(dir.clone()) };
+            self.show_native_shell_menu(target, shift, cx);
+            return;
+        }
         // Windows 11's desktop menu has no paste button above it: the menu is only its rows
         let view = fluent_menu::show_on_glass(Menu { quick: Vec::new(), items }, window.mouse_position(), window, cx);
         let own = more_prefix(&ctx);
-        match self.backend.as_ref().and_then(|b| b.target_dir()).filter(|_| !read_only) {
-            Some(dir) => self.load_shell(view.downgrade(), ShellTarget::Background(dir), true, own, cx),
+        match target_dir {
+            Some(dir) => {
+                let target = if desktop_bg { ShellTarget::DesktopBackground(dir.clone()) } else { ShellTarget::Background(dir.clone()) };
+                let names = crate::ctx_menu::variable_names(&[], &dir);
+                self.load_shell(view.downgrade(), target, true, desktop_bg, shift, vec![dir], names, own, cx);
+            }
             None => {
                 let none = with_own(own.iter().map(|c| own_more_item(&me, c.clone())).collect(), self.shell_items_off());
                 view.update(cx, |m, cx| m.set_pending("more", none, cx));
@@ -270,15 +299,68 @@ impl DesktopView {
         }
     }
 
-    /// Fills "Show more options" (and, for the background, the shell's templates under "New") when the shell has answered.
-    fn load_shell(&mut self, menu: WeakEntity<MenuView>, target: ShellTarget, background: bool, own: Vec<BgCmd>, cx: &mut Context<Self>) {
+    fn show_native_shell_menu(&mut self, target: ShellTarget, extended: bool, cx: &mut Context<Self>) {
+        let pos = cursor();
         let (tx, rx) = oneshot::channel();
         rf_win::sta::run_menu(move |owner| {
-            let _ = tx.send(rf_win::ctxmenu::build(owner, &target, false).map_err(|e| format!("{e:#}")));
+            let r = match &target {
+                ShellTarget::Items(items) => rf_win::ctxmenu::show_for_items(owner, items, pos, extended, &[]),
+                ShellTarget::One(item) => rf_win::ctxmenu::show_for_one(owner, item, pos, extended, &[]),
+                ShellTarget::Background(dir) => rf_win::ctxmenu::show_for_background(owner, dir, pos, extended, &[]),
+                ShellTarget::DesktopBackground(dir) => rf_win::ctxmenu::show_for_desktop_background(owner, dir, pos, extended, &[]),
+            };
+            if let Err(e) = &r {
+                log::warn!("desktop native shell menu: {e:#}");
+            }
+            let _ = tx.send(r.ok());
         });
         let me = cx.entity().downgrade();
         cx.spawn(async move |_, cx| {
-            let result = rx.await.unwrap_or_else(|_| Err("cancelled".into()));
+            let outcome = rx.await.ok().flatten();
+            let _ = me.update(cx, |v, cx| match outcome {
+                Some(MenuOutcome::Rename) => v.rename_from_menu(cx),
+                Some(MenuOutcome::Invoked(_)) => v.refresh(cx),
+                Some(MenuOutcome::OpenLocation(target)) => {
+                    crate::dock::actions::run_rustyfiles(crate::dock::actions::show_in_folder_args(&target));
+                }
+                _ => {}
+            });
+        })
+        .detach();
+    }
+
+    /// Fills "Show more options" (and, for the background, the shell's templates under "New") when the shell has answered.
+    #[allow(clippy::too_many_arguments)]
+    fn load_shell(
+        &mut self,
+        menu: WeakEntity<MenuView>,
+        target: ShellTarget,
+        background: bool,
+        desktop_background: bool,
+        extended: bool,
+        pkg_items: Vec<PathBuf>,
+        names: Vec<String>,
+        own: Vec<BgCmd>,
+        cx: &mut Context<Self>,
+    ) {
+        let (tx, rx) = oneshot::channel();
+        rf_win::sta::run_menu(move |owner| {
+            let packaged = if !pkg_items.is_empty() {
+                let shown = if desktop_background {
+                    rf_win::pkgverbs::for_desktop_background(&pkg_items[0])
+                } else {
+                    rf_win::pkgverbs::for_items(&pkg_items, background)
+                };
+                crate::ctx_menu::packaged_commands(shown)
+            } else {
+                Vec::new()
+            };
+            let built = rf_win::ctxmenu::build(owner, &target, extended).map_err(|e| format!("{e:#}"));
+            let _ = tx.send((built, packaged));
+        });
+        let me = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            let (result, packaged) = rx.await.unwrap_or_else(|_| (Err("cancelled".into()), Vec::new()));
             cx.update(|cx| {
                 let (more, new) = match result {
                     Ok((session, shell)) => split_shell_items(&me, session, shell, background, cx),
@@ -287,6 +369,7 @@ impl DesktopView {
                         (Pending::Failed, Pending::Failed)
                     }
                 };
+                let more = crate::ctx_menu::with_packaged(packaged, more, &cx.global::<crate::settings::Settings>().menu, &names);
                 // (ours first, whatever the shell answered: they are there even when it did not)
                 let more = with_own(own.iter().map(|c| own_more_item(&me, c.clone())).collect(), more);
                 let inline = !cx.global::<crate::settings::Settings>().menu.shell_submenu;
@@ -305,6 +388,10 @@ impl DesktopView {
         })
         .detach();
     }
+}
+
+fn first_is_virtual(view: &DesktopView, ids: &[rf_core::desktop::items::ItemId]) -> bool {
+    ids.first().and_then(|i| view.item(i)).is_some_and(|it| it.is_virtual())
 }
 
 /// The wording of the three sizes, as Windows 11's menu has it.

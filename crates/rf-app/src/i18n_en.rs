@@ -3421,5 +3421,7 @@ pub const EN: &[(&str, &str)] = &[
     ("Sağ adada anlık indirme ve yükleme hızını gösterir. Tam ekran uygulama veya Oyun Modu etkinken kaynak tasarrufu için otomatik gizlenir ve ölçüm durdurulur.", "Shows live download and upload speeds on the right island. Automatically hides and pauses polling when any app is fullscreen or Game Mode is active to save resources."),
     ("Uygulama teması", "App theme"),
     ("Hazır renk temalarından birini seçin; yüzeyler ve vurgu renkleri anında değişir.", "Choose one of the curated color palettes; surfaces and accent colors update immediately."),
+    ("Eski Windows'ta HyperGlass için ekran paylaşımından gizle", "Hide from screen sharing for HyperGlass on older Windows"),
+    ("Kapalıyken Discord ve ekran kaydı uygulamalarında pencere, Dock ve menüler her zaman görünür kalır (gerekirse Acrylic/Mica kullanılır). Açıkken Windows 11 24H2 öncesi sürümlerde HyperGlass kullanılır ama pencereler ekran paylaşımında görünmez.", "When off, windows, the Dock, and menus stay visible in Discord and screen recording apps (falling back to Acrylic/Mica when needed). When on, HyperGlass runs on Windows versions earlier than 11 24H2, but windows are hidden from screen sharing."),
 ];
 

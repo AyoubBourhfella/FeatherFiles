@@ -112,7 +112,7 @@ impl VolumeReader {
         let mut starts = Vec::with_capacity(paths.len());
         let mut total = 0u64;
         for p in paths {
-            let f = File::open(p)?;
+            let f = crate::retry_transient_io(|| File::open(p))?;
             let len = f.metadata()?.len();
             starts.push(total);
             total += len;
@@ -163,7 +163,7 @@ pub fn open_source(path: &Path) -> io::Result<Box<dyn ReadSeek>> {
         let set = volume_set(path);
         return Ok(Box::new(VolumeReader::open(&set)?));
     }
-    Ok(Box::new(File::open(path)?))
+    Ok(Box::new(crate::retry_transient_io(|| File::open(path))?))
 }
 
 /// Total size of the archive on disk (sum of all parts for a split set).

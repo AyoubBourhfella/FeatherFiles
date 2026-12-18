@@ -136,9 +136,14 @@ pub fn newest_of_each(full_names: Vec<String>) -> Vec<String> {
 /// Whether a command declared for `types` is for these items: the folder's background, or every item (a file by `*` or its
 /// extension, a folder by `Directory`, a drive's root by `Drive` or `Directory`).
 pub fn applies(types: &[String], items: &[PathBuf], background: bool) -> bool {
+    applies_for(types, items, background, false)
+}
+
+/// [`applies`], also matching `DesktopBackground` when targeting the Desktop's empty area.
+pub fn applies_for(types: &[String], items: &[PathBuf], background: bool, desktop_background: bool) -> bool {
     let has = |t: &str| types.iter().any(|x| x.eq_ignore_ascii_case(t));
     if background {
-        return has("Directory\\Background");
+        return has("Directory\\Background") || (desktop_background && has("DesktopBackground"));
     }
     !items.is_empty()
         && items.iter().all(|p| {
@@ -504,10 +509,19 @@ fn parse_clsid(name: &str) -> Option<GUID> {
 
 /// The packaged apps' commands for `items` (the folder itself with `background`), as the menu shows them. On the shell STA.
 pub fn for_items(items: &[PathBuf], background: bool) -> Vec<Shown> {
+    for_items_with(items, background, false)
+}
+
+/// The packaged apps' commands for the empty Desktop (`Directory\Background` and `DesktopBackground`). On the shell STA.
+pub fn for_desktop_background(dir: &Path) -> Vec<Shown> {
+    for_items_with(&[dir.to_path_buf()], true, true)
+}
+
+fn for_items_with(items: &[PathBuf], background: bool, desktop_background: bool) -> Vec<Shown> {
     let blocked = blocked();
     let wanted: Vec<Declared> = declared()
         .into_iter()
-        .filter(|d| applies(&d.types, items, background) && !is_terminal_here(&d.clsid) && !blocked.contains(&d.clsid))
+        .filter(|d| applies_for(&d.types, items, background, desktop_background) && !is_terminal_here(&d.clsid) && !blocked.contains(&d.clsid))
         .collect();
     let mut keep = Vec::new();
     let mut out = Vec::new();
@@ -615,6 +629,9 @@ mod tests {
         assert!(!applies(&t(&["*"]), std::slice::from_ref(&dir), false), "a folder is not a file");
         assert!(applies(&t(&["Directory"]), std::slice::from_ref(&dir), false));
         assert!(applies(&t(&["Directory\\Background"]), &[], true));
+        assert!(!applies(&t(&["DesktopBackground"]), &[], true));
+        assert!(applies_for(&t(&["DesktopBackground"]), &[], true, true));
+        assert!(applies_for(&t(&["Directory\\Background"]), &[], true, true));
         assert!(!applies(&t(&["Directory"]), &[], true), "the background is its own kind");
         assert!(!applies(&t(&["*"]), &[file.clone(), dir.clone()], false), "every item must fit");
         assert!(applies(&t(&["Drive"]), &[PathBuf::from("C:\\")], false));

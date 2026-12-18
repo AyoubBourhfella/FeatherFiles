@@ -78,6 +78,42 @@ use anyhow::{Context, Result, bail};
 const CHUNK: usize = 256 * 1024;
 const REPARSE_POINT: u32 = 0x400;
 
+const TRANSIENT_BACKOFF_MS: [u64; 5] = [15, 40, 90, 180, 350];
+
+#[cfg(windows)]
+fn is_transient_io(e: &io::Error) -> bool {
+    // ERROR_ACCESS_DENIED (5), ERROR_SHARING_VIOLATION (32), ERROR_LOCK_VIOLATION (33): Windows Defender / Explorer indexer brief locks
+    matches!(e.raw_os_error(), Some(5 | 32 | 33))
+}
+
+#[cfg(not(windows))]
+fn is_transient_io(_: &io::Error) -> bool {
+    false
+}
+
+/// Retries brief Windows sharing/lock violations on archive opens and file creation before giving up.
+pub(crate) fn retry_transient_io<T>(mut op: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    for delay_ms in TRANSIENT_BACKOFF_MS {
+        match op() {
+            Err(e) if is_transient_io(&e) => std::thread::sleep(std::time::Duration::from_millis(delay_ms)),
+            other => return other,
+        }
+    }
+    op()
+}
+
+pub(crate) fn retry_rarchive_open<T>(mut op: impl FnMut() -> std::result::Result<T, rarchive::Error>) -> std::result::Result<T, rarchive::Error> {
+    for delay_ms in TRANSIENT_BACKOFF_MS {
+        match op() {
+            Err(rarchive::Error::Io(ref e)) if is_transient_io(e) => {
+                std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+            }
+            other => return other,
+        }
+    }
+    op()
+}
+
 /// Returned (inside `anyhow::Error`, detect with `downcast_ref::<Cancelled>()`) when the
 /// `cancelled` callback fired.
 #[derive(Debug, Clone, Copy)]
@@ -375,7 +411,7 @@ fn kind_of(path: &Path) -> Option<Kind> {
 
 /// Detects zip / 7z / rar by magic bytes.
 fn sniff_kind(path: &Path) -> Option<Kind> {
-    let mut f = File::open(path).ok()?;
+    let mut f = retry_transient_io(|| File::open(path)).ok()?;
     let mut b = [0u8; 6];
     f.read_exact(&mut b).ok()?;
     if &b == b"7z\xBC\xAF\x27\x1C" {
@@ -674,39 +710,32 @@ pub fn list(path: &Path) -> Result<Vec<ArchiveEntry>> {
 pub fn list_with(path: &Path, opts: &Options) -> Result<Vec<ArchiveEntry>> {
     let kind = kind_of(path).with_context(|| crate::tr::tr("Desteklenmeyen arşiv türü: {path}").replace("{path}", &path.display().to_string()))?;
     match kind {
-        Kind::Zip if rarchive::Archive::open(path).is_ok() => {
-            // our own reader lists anything with a readable directory (split sets too)
-            let a = rarchive::Archive::open(path).map_err(own::map_err)?;
-            Ok(a.entries()
-                .iter()
-                .map(|e| ArchiveEntry {
-                    path: own::display_name(e),
-                    size: e.size,
-                    packed: e.packed_size,
-                    is_dir: e.is_dir,
-                    modified_ms: own::mtime(e).map_or(0, mtime_ms),
-                    encrypted: e.encrypted,
-                })
-                .collect())
-        }
-        Kind::Zip => {
-            let mut za = zip::ZipArchive::new(BufReader::new(open_source(path)?)).context(crate::tr::tr("Zip dosyası okunamadı"))?;
-            let mut out = Vec::with_capacity(za.len());
-            for i in 0..za.len() {
-                let f = za.by_index_raw(i).context(crate::tr::tr("Zip girdisi okunamadı"))?;
-                out.push(ArchiveEntry {
-                    path: f.name().map(|n| names::entry_name(f.name_raw(), n).into_owned()).unwrap_or_default(),
-                    size: f.size(),
-                    packed: f.compressed_size(),
-                    is_dir: f.is_dir(),
-                    modified_ms: zip_mtime(f.last_modified()).map_or(0, mtime_ms),
-                    encrypted: f.encrypted(),
-                });
+        Kind::Zip => match retry_rarchive_open(|| rarchive::Archive::open(path)) {
+            Ok(a) => {
+                // our own reader lists anything with a readable directory (split sets too)
+                Ok(own_entries(&a))
             }
-            Ok(out)
-        }
-        Kind::SevenZ if own_archive(path, opts)?.is_some() => Ok(own_entries(&own_archive(path, opts)?.unwrap())),
+            Err(_) => {
+                let mut za = zip::ZipArchive::new(BufReader::new(open_source(path)?)).context(crate::tr::tr("Zip dosyası okunamadı"))?;
+                let mut out = Vec::with_capacity(za.len());
+                for i in 0..za.len() {
+                    let f = za.by_index_raw(i).context(crate::tr::tr("Zip girdisi okunamadı"))?;
+                    out.push(ArchiveEntry {
+                        path: f.name().map(|n| names::entry_name(f.name_raw(), n).into_owned()).unwrap_or_default(),
+                        size: f.size(),
+                        packed: f.compressed_size(),
+                        is_dir: f.is_dir(),
+                        modified_ms: zip_mtime(f.last_modified()).map_or(0, mtime_ms),
+                        encrypted: f.encrypted(),
+                    });
+                }
+                Ok(out)
+            }
+        },
         Kind::SevenZ => {
+            if let Some(a) = own_archive(path, opts)? {
+                return Ok(own_entries(&a));
+            }
             let ar = open_7z_archive(path, opts)?;
             Ok(ar
                 .files
@@ -784,8 +813,10 @@ pub fn list_with(path: &Path, opts: &Options) -> Result<Vec<ArchiveEntry>> {
 pub fn needs_password(path: &Path) -> Result<bool> {
     let kind = kind_of(path).with_context(|| crate::tr::tr("Desteklenmeyen arşiv türü: {path}").replace("{path}", &path.display().to_string()))?;
     match kind {
-        Kind::Zip if own_zip(path, &Options::default()).is_some() => Ok(own_zip(path, &Options::default()).unwrap().needs_password()),
         Kind::Zip => {
+            if let Some(a) = own_zip(path, &Options::default()) {
+                return Ok(a.needs_password());
+            }
             let mut za = zip::ZipArchive::new(BufReader::new(open_source(path)?)).context(crate::tr::tr("Zip dosyası okunamadı"))?;
             for i in 0..za.len() {
                 if za.by_index_raw(i).context(crate::tr::tr("Zip girdisi okunamadı"))?.encrypted() {
@@ -794,14 +825,15 @@ pub fn needs_password(path: &Path) -> Result<bool> {
             }
             Ok(false)
         }
-        Kind::SevenZ if matches!(rarchive::Archive::open(path), Err(rarchive::Error::NeedPassword)) => Ok(true),
-        Kind::SevenZ if own_archive(path, &Options::default()).ok().flatten().is_some() => {
-            Ok(own_archive(path, &Options::default())?.unwrap().needs_password())
-        }
-        Kind::SevenZ => match open_7z_archive(path, &Options::default()) {
-            Ok(ar) => Ok(sz_is_encrypted(&ar)),
+        Kind::SevenZ => match own_archive(path, &Options::default()) {
             Err(e) if e.downcast_ref::<PasswordError>().is_some() => Ok(true),
             Err(e) => Err(e),
+            Ok(Some(a)) => Ok(a.needs_password()),
+            Ok(None) => match open_7z_archive(path, &Options::default()) {
+                Ok(ar) => Ok(sz_is_encrypted(&ar)),
+                Err(e) if e.downcast_ref::<PasswordError>().is_some() => Ok(true),
+                Err(e) => Err(e),
+            },
         },
         Kind::Rar => rar::needs_password(path),
         _ => Ok(false),
@@ -815,10 +847,10 @@ pub fn needs_password(path: &Path) -> Result<bool> {
 pub fn check_password(path: &Path, opts: &Options) -> Result<()> {
     let kind = kind_of(path).with_context(|| crate::tr::tr("Desteklenmeyen arşiv türü: {path}").replace("{path}", &path.display().to_string()))?;
     match kind {
-        Kind::Zip if own_zip(path, opts).is_some() => {
-            own_zip(path, opts).unwrap().verify_password().map_err(own::map_err)
-        }
         Kind::Zip => {
+            if let Some(a) = own_zip(path, opts) {
+                return a.verify_password().map_err(own::map_err);
+            }
             let Some(pw) = opts.password.as_deref() else { return Err(PasswordError::Required.into()) };
             let mut za = zip::ZipArchive::new(BufReader::new(open_source(path)?)).context(crate::tr::tr("Zip dosyası okunamadı"))?;
             for i in 0..za.len() {
@@ -839,7 +871,13 @@ pub fn check_password(path: &Path, opts: &Options) -> Result<()> {
             Ok(())
         }
         Kind::Rar => rar::check_password(path, opts),
-        Kind::SevenZ if own_archive(path, opts)?.is_some() => own_archive(path, opts)?.unwrap().verify_password().map_err(own::map_err),
+        Kind::SevenZ => {
+            if let Some(a) = own_archive(path, opts)? {
+                a.verify_password().map_err(own::map_err)
+            } else {
+                list_with(path, opts).map(|_| ())
+            }
+        }
         _ => list_with(path, opts).map(|_| ()),
     }
 }
@@ -1087,7 +1125,20 @@ fn extract_zip(
         if a.needs_password() {
             a.verify_password().map_err(own::map_err)?;
         }
-        return own::extract(a, dest, &Only::new(&opts.only), progress, cancelled);
+        let wrote_any = std::sync::atomic::AtomicBool::new(false);
+        match own::extract(a, dest, &Only::new(&opts.only), Some(&wrote_any), progress, cancelled) {
+            Ok(stats) => return Ok(stats),
+            Err(e)
+                if !wrote_any.load(std::sync::atomic::Ordering::Acquire)
+                    && e.downcast_ref::<Cancelled>().is_none()
+                    && e.downcast_ref::<PasswordError>().is_none()
+                    && !e.to_string().contains("güvensiz")
+                    && !e.to_string().contains("limit") =>
+            {
+                log::warn!("archive: rarchive extract failed before writing ({e}); falling back to zip reader");
+            }
+            Err(e) => return Err(e),
+        }
     }
     let mut za = zip::ZipArchive::new(BufReader::new(open_source(archive)?)).context(crate::tr::tr("Zip dosyası okunamadı"))?;
     // Validate every name first so a hostile archive writes nothing at all.
@@ -1134,7 +1185,7 @@ fn extract_zip(
 /// The archive through our own decoder when it can do all of it; password problems come
 /// back as [`PasswordError`] (archives with encrypted names need the password to open).
 fn own_archive(path: &Path, opts: &Options) -> Result<Option<rarchive::Archive>> {
-    match rarchive::Archive::open_with_password(path, opts.pw()) {
+    match retry_rarchive_open(|| rarchive::Archive::open_with_password(path, opts.pw())) {
         Ok(a) if a.can_extract() => Ok(Some(a)),
         Err(e @ (rarchive::Error::NeedPassword | rarchive::Error::BadPassword)) => Err(own::map_err(e)),
         _ => Ok(None),
@@ -1159,7 +1210,7 @@ fn own_entries(a: &rarchive::Archive) -> Vec<ArchiveEntry> {
 /// The ZIP through our own decoder, when it can do all of it (split and spanned sets
 /// included; unsupported methods / encryption go through the zip crate).
 fn own_zip(path: &Path, opts: &Options) -> Option<rarchive::Archive> {
-    rarchive::Archive::open_with_password(path, opts.pw()).ok().filter(|a| a.can_extract())
+    retry_rarchive_open(|| rarchive::Archive::open_with_password(path, opts.pw())).ok().filter(|a| a.can_extract())
 }
 
 /// Opens one zip entry, decrypting when needed; password problems become [`PasswordError`].
@@ -1192,7 +1243,7 @@ fn extract_7z(
         if a.needs_password() {
             a.verify_password().map_err(own::map_err)?;
         }
-        return own::extract(a, dest, &Only::new(&opts.only), progress, cancelled);
+        return own::extract(a, dest, &Only::new(&opts.only), None, progress, cancelled);
     }
     let ar = open_7z_archive(archive, opts)?;
     let encrypted = sz_is_encrypted(&ar);
@@ -3292,5 +3343,53 @@ mod tests {
     fn formats_listed() {
         assert!(formats().contains(&"7z") && formats().contains(&"tar.zst"));
         assert!(is_supported(Path::new("a.TAR.GZ")) && !is_supported(Path::new("a.docx")));
+    }
+
+    #[test]
+    fn retry_transient_io_recovers_after_brief_sharing_errors() {
+        #[cfg(windows)]
+        {
+            let mut tries = 0;
+            let val = retry_transient_io(|| {
+                tries += 1;
+                if tries < 3 { Err(io::Error::from_raw_os_error(32)) } else { Ok(42) }
+            })
+            .unwrap();
+            assert_eq!(val, 42);
+            assert_eq!(tries, 3);
+        }
+
+        let mut tries = 0;
+        let err = retry_transient_io(|| {
+            tries += 1;
+            Err::<(), _>(io::Error::new(io::ErrorKind::NotFound, "missing"))
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        assert_eq!(tries, 1);
+    }
+
+    #[test]
+    fn small_244kb_zip_extracts_reliably_every_time_even_with_collisions() {
+        let out = tmp("small244k");
+        let src_dir = out.join("src");
+        fs::create_dir_all(&src_dir).unwrap();
+        let payload: Vec<u8> = (0..(244 * 1024)).map(|i| ((i * 31 + 7) & 0xff) as u8).collect();
+        fs::write(src_dir.join("bundle.bin"), &payload).unwrap();
+        let arch = out.join("small.zip");
+        compress(&[src_dir.join("bundle.bin")], &arch, Format::Zip, 1, &mut |_| {}, &|| false).unwrap();
+
+        let fresh = out.join("fresh");
+        let stats1 = extract(&arch, &fresh, &mut |_| {}, &|| false).unwrap();
+        assert_eq!(stats1.files, 1);
+        assert_eq!(fs::read(fresh.join("bundle.bin")).unwrap(), payload);
+
+        // Extract again into the same folder so collision renaming + single-threaded small-zip path are exercised repeatedly.
+        let stats2 = extract(&arch, &fresh, &mut |_| {}, &|| false).unwrap();
+        assert_eq!(stats2.files, 1);
+        assert_eq!(stats2.renamed, 1);
+        assert_eq!(fs::read(fresh.join("bundle (2).bin")).unwrap(), payload);
+
+        let _ = fs::remove_dir_all(&out);
     }
 }

@@ -21,8 +21,8 @@ pub const ARG: &str = "--update-splash";
 const ANIMATION: &[u8] = include_bytes!("../assets/splash.webp");
 const W: f32 = 520.;
 const H: f32 = 300.;
-/// The bar's colour, as Setup.exe's (`--splashProgressColor`).
-const ORANGE: u32 = 0xff6a1a;
+/// The bar's colour, as Setup.exe's (`--splashProgressColor`): FeatherFiles' sky blue.
+const ACCENT: u32 = 0x38bdf8;
 const GIVE_UP: Duration = Duration::from_secs(120);
 
 struct Splash {
@@ -43,7 +43,7 @@ impl Render for Splash {
             // (a click puts it away: should the new window ever not be seen, nobody needs the Task Manager for this one)
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.quit())
             .children(self.frame.clone().map(|f| img(f).size_full().object_fit(ObjectFit::Cover)))
-            // how far is not known: a stretch of orange runs along the bottom
+            // how far is not known: a stretch of the accent colour runs along the bottom
             .child(
                 div().absolute().left_0().right_0().bottom_0().h(px(4.)).bg(hsla(0., 0., 1., 0.08)).child(
                     div()
@@ -51,7 +51,7 @@ impl Render for Splash {
                         .top_0()
                         .bottom_0()
                         .w(px(W * 0.3))
-                        .bg(rgb(ORANGE))
+                        .bg(rgb(ACCENT))
                         .with_animation("run", Animation::new(Duration::from_millis(1400)).repeat(), |d, t| d.left(px(-W * 0.3 + t * W * 1.3))),
                 ),
             )
@@ -65,10 +65,10 @@ fn play(send: impl Fn(Arc<RenderImage>) -> bool) {
     loop {
         let Ok(dec) = image::codecs::webp::WebPDecoder::new(std::io::Cursor::new(ANIMATION)) else { return };
         let mut due = Instant::now();
-        let mut any = false;
+        let mut frames = 0usize;
         for f in dec.into_frames() {
             let Ok(f) = f else { break };
-            any = true;
+            frames += 1;
             let delay = Duration::from(f.delay()).max(Duration::from_millis(15));
             let mut buf = f.into_buffer();
             for px in buf.chunks_exact_mut(4) {
@@ -83,7 +83,8 @@ fn play(send: impl Fn(Arc<RenderImage>) -> bool) {
             }
             due += delay;
         }
-        if !any {
+        // nothing to play (or a still picture: its one frame stays on show, and the thread is not woken again for it)
+        if frames <= 1 {
             return;
         }
     }
@@ -238,16 +239,14 @@ mod tests {
         assert_eq!(super::exe_from_args(["x.exe", "--update-splash"].map(String::from)), None);
     }
 
-    /// The animation in the exe decodes: frames at 2x, a frame rate near 30 a second.
+    /// The picture in the exe decodes at 2x (a still FeatherFiles splash, or an animation of several frames).
     #[test]
     fn animation_decodes() {
         use image::AnimationDecoder as _;
         let dec = image::codecs::webp::WebPDecoder::new(std::io::Cursor::new(super::ANIMATION)).unwrap();
         let frames: Vec<_> = dec.into_frames().collect::<Result<_, _>>().unwrap();
-        assert!(frames.len() > 60, "{} frames", frames.len());
+        assert!(!frames.is_empty());
         let f = &frames[0];
         assert_eq!((f.buffer().width(), f.buffer().height()), (1040, 600));
-        let ms = std::time::Duration::from(f.delay()).as_millis();
-        assert!((25..=40).contains(&ms), "{ms} ms a frame");
     }
 }

@@ -2179,7 +2179,7 @@ fn create_shortcuts(items: Vec<PathBuf>) {
 type OwnProgram = (String, Option<rf_win::thumbs::Bgra>);
 
 /// A packaged app's command for the menu, with its icon read on the worker.
-struct Packaged {
+pub(crate) struct Packaged {
     id: usize,
     title: String,
     mnemonic: Option<char>,
@@ -2189,7 +2189,7 @@ struct Packaged {
 }
 
 /// The packaged commands with their icons (on the shell STA).
-fn packaged_commands(shown: Vec<rf_win::pkgverbs::Shown>) -> Vec<Packaged> {
+pub(crate) fn packaged_commands(shown: Vec<rf_win::pkgverbs::Shown>) -> Vec<Packaged> {
     shown
         .into_iter()
         .map(|s| {
@@ -2237,7 +2237,7 @@ fn packaged_items(cmds: Vec<Packaged>) -> Vec<Item> {
 ///
 /// Settings › Menu decides which of the two are listed (`program_commands`) and leaves out the commands hidden one by one
 /// (`hidden_commands`); the commands of both are noted for that list ([`seen_commands`]).
-fn with_packaged(packaged: Vec<Packaged>, rest: Pending, prefs: &crate::settings::MenuPrefs, names: &[String]) -> Pending {
+pub(crate) fn with_packaged(packaged: Vec<Packaged>, rest: Pending, prefs: &crate::settings::MenuPrefs, names: &[String]) -> Pending {
     use crate::settings::ProgramCommands;
     let prefer_classic = prefs.prefer_classic_commands;
     let ready = matches!(rest, Pending::Ready(_));
@@ -2365,7 +2365,7 @@ fn note_seen(items: &[Item], origin: CommandOrigin, names: &[String]) {
 
 /// The names programs may write into their commands for these items: each one's file name and name without extension, and the
 /// folder's name (for several items), the longest first.
-fn variable_names(items: &[PathBuf], dir: &std::path::Path) -> Vec<String> {
+pub(crate) fn variable_names(items: &[PathBuf], dir: &std::path::Path) -> Vec<String> {
     let mut names: Vec<String> = items
         .iter()
         .flat_map(|p| [p.file_name(), p.file_stem()])

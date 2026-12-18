@@ -261,16 +261,27 @@ impl AnnotateView {
 
     fn pin(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let frame = self.composed_frame();
+        super::work_begin();
         let (tx, rx) = futures::channel::oneshot::channel();
-        std::thread::spawn(move || {
+        let spawned = std::thread::Builder::new().name("rf-snip-annotate-pin".into()).spawn(move || {
             let _ = tx.send(rf_win::snip::encode::png(&frame));
         });
+        if let Err(e) = spawned {
+            log::warn!("snip annotate: could not start pin encoder: {e}");
+            super::work_end(cx);
+            self.close(window, cx);
+            return;
+        }
         cx.spawn(async move |_, cx| {
-            if let Ok(png) = rx.await
-                && !png.is_empty()
-            {
-                cx.update(|cx| super::pin::open(Arc::new(png), cx));
-            }
+            let png = rx.await;
+            cx.update(|cx| {
+                if let Ok(png) = png
+                    && !png.is_empty()
+                {
+                    super::pin::open(Arc::new(png), cx);
+                }
+                super::work_end(cx);
+            });
         })
         .detach();
         self.close(window, cx);

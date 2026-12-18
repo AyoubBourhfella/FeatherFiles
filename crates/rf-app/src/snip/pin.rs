@@ -14,9 +14,27 @@ use rf_win::snip::encode::decode_png;
 
 use crate::t;
 
+pub(crate) fn pin_logical_size(w: u32, h: u32, scale: f32, disp_w: f32, disp_h: f32) -> (f32, f32) {
+    let s = scale.max(1.0);
+    let lw = w.max(1) as f32 / s;
+    let lh = h.max(1) as f32 / s;
+    let max_w = (disp_w * 0.72).max(120.0);
+    let max_h = (disp_h * 0.72).max(80.0);
+    let fit = (max_w / lw).min(max_h / lh).min(1.0);
+    ((lw * fit).clamp(120.0, max_w), (lh * fit).clamp(80.0, max_h))
+}
+
+pub(crate) fn opacity_for_step(step: u8) -> f32 {
+    match step {
+        1 => 0.75,
+        2 => 0.50,
+        _ => 1.0,
+    }
+}
+
 /// Opens an always-on-top floating pin window showing `png`.
 pub fn open(png: Arc<Vec<u8>>, cx: &mut App) {
-    super::work_begin();
+    super::pin_begin();
     let (tx, rx) = futures::channel::oneshot::channel();
     let spawned = std::thread::Builder::new().name("rf-snip-pin-decode".into()).spawn(move || {
         let res = decode_png(&png).and_then(|f| {
@@ -28,31 +46,26 @@ pub fn open(png: Arc<Vec<u8>>, cx: &mut App) {
         let _ = tx.send(res);
     });
     if spawned.is_err() {
-        super::WORKING.fetch_sub(1, Ordering::Relaxed);
-        super::ended(cx);
+        super::pin_end(cx);
         return;
     }
     cx.spawn(async move |cx| {
         let Ok(Some((w, h, img, png))) = rx.await else {
-            cx.update(super::work_end);
+            cx.update(super::pin_end);
             return;
         };
-        cx.update(|cx| {
-            let scale = cx
-                .primary_display()
-                .map_or(1.0_f32, |d| {
-                    let b = d.bounds();
-                    let _ = b;
-                    1.0
-                });
-            let _ = scale;
-            let (max_w, max_h) = cx.primary_display().map_or((960.0_f32, 640.0_f32), |d| {
+        let hwnd = cx.update(|cx| {
+            let monitors = rf_win::desktop::monitors::list();
+            let scale = monitors
+                .iter()
+                .find(|m| m.primary)
+                .or_else(|| monitors.first())
+                .map_or(1.0_f32, |m| (m.dpi as f32 / 96.0).max(1.0));
+            let (disp_w, disp_h) = cx.primary_display().map_or((1333.0_f32, 888.0_f32), |d| {
                 let b = d.bounds();
-                (f32::from(b.size.width) * 0.72, f32::from(b.size.height) * 0.72)
+                (f32::from(b.size.width), f32::from(b.size.height))
             });
-            let fit = (max_w / w.max(1) as f32).min(max_h / h.max(1) as f32).min(1.0);
-            let base_w = ((w as f32) * fit).clamp(120.0, max_w);
-            let base_h = ((h as f32) * fit).clamp(80.0, max_h);
+            let (base_w, base_h) = pin_logical_size(w, h, scale, disp_w, disp_h);
             let bounds = WindowBounds::centered(size(px(base_w), px(base_h)), cx);
             let opts = WindowOptions {
                 window_bounds: Some(bounds),
@@ -63,23 +76,30 @@ pub fn open(png: Arc<Vec<u8>>, cx: &mut App) {
                 is_movable: true,
                 is_resizable: false,
                 is_minimizable: false,
-                window_background: WindowBackgroundAppearance::Opaque,
+                window_background: WindowBackgroundAppearance::Transparent,
                 ..Default::default()
             };
             match cx.open_window(opts, move |window, cx| {
                 cx.new(|cx| PinnedSnipView::new(base_w, base_h, img, png, window, cx))
             }) {
-                Ok(h) => {
-                    if let Ok(hwnd) = h.update(cx, |_, window, _| crate::look::window::hwnd_of(window)) {
-                        rf_win::snip::place::prepare_pinned(hwnd);
+                Ok(h) => match h.update(cx, |_, window, _| crate::look::window::hwnd_of(window)) {
+                    Ok(hwnd) => Some(hwnd),
+                    Err(_) => {
+                        super::pin_end(cx);
+                        None
                     }
-                }
+                },
                 Err(e) => {
                     log::warn!("snip pin: could not open window: {e:#}");
-                    super::work_end(cx);
+                    super::pin_end(cx);
+                    None
                 }
             }
         });
+        // Run SetWindowPos / SWP_FRAMECHANGED outside GPUI's AppCell borrow so Win32 messages cannot re-enter while AppCell is borrowed.
+        if let Some(hwnd) = hwnd {
+            rf_win::snip::place::prepare_pinned(hwnd);
+        }
     })
     .detach();
 }
@@ -101,7 +121,7 @@ impl Drop for PinnedSnipView {
     fn drop(&mut self) {
         if !self.closed {
             self.closed = true;
-            super::WORKING.fetch_sub(1, Ordering::Relaxed);
+            super::PINNED.fetch_sub(1, Ordering::Relaxed);
         }
     }
 }
@@ -118,6 +138,21 @@ impl PinnedSnipView {
         let hwnd = crate::look::window::hwnd_of(window);
         let focus = cx.focus_handle();
         focus.focus(window, cx);
+        let view = cx.entity().downgrade();
+        window.on_window_should_close(cx, move |window, cx| {
+            if let Some(v) = view.upgrade() {
+                v.update(cx, |this, cx| this.close(window, cx));
+            }
+            false
+        });
+        cx.on_release(|this: &mut Self, cx| {
+            if !this.closed {
+                this.closed = true;
+                cx.drop_image(this.image.clone(), None);
+                cx.defer(super::pin_end);
+            }
+        })
+        .detach();
         Self {
             base_w,
             base_h,
@@ -137,18 +172,12 @@ impl PinnedSnipView {
             self.closed = true;
             let _ = window.drop_image(self.image.clone());
             window.remove_window();
-            cx.defer(super::work_end);
+            cx.defer(super::pin_end);
         }
     }
 
     fn cycle_opacity(&mut self, cx: &mut Context<Self>) {
         self.opacity_step = (self.opacity_step + 1) % 3;
-        let alpha = match self.opacity_step {
-            1 => 190,
-            2 => 128,
-            _ => 255,
-        };
-        rf_win::snip::place::set_window_opacity(self.hwnd, alpha);
         cx.notify();
     }
 
@@ -199,6 +228,7 @@ impl Render for PinnedSnipView {
             .border_1()
             .border_color(accent)
             .bg(black())
+            .opacity(opacity_for_step(self.opacity_step))
             .on_hover(cx.listener(|this, on: &bool, _, cx| {
                 this.hovered = *on;
                 cx.notify();
@@ -219,8 +249,13 @@ impl Render for PinnedSnipView {
                 cx.listener(|this, ev: &MouseDownEvent, window, cx| {
                     if ev.click_count >= 2 {
                         this.close(window, cx);
-                    } else if this.hwnd != 0 {
-                        rf_win::snip::place::drag_window(this.hwnd);
+                    } else if ev.click_count == 1 && this.hwnd != 0 {
+                        let hwnd = this.hwnd;
+                        // Defer modal WM_NCLBUTTONDOWN(HTCAPTION) out of GPUI's AppCell borrow to prevent WndProc re-entrancy panics.
+                        cx.spawn(async move |_, _| {
+                            rf_win::snip::place::drag_window(hwnd);
+                        })
+                        .detach();
                     }
                 }),
             )
@@ -283,5 +318,27 @@ impl Render for PinnedSnipView {
                         ),
                 )
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{opacity_for_step, pin_logical_size};
+
+    #[test]
+    fn pin_logical_size_scales_for_dpi_and_preserves_aspect_when_clamped() {
+        assert_eq!(pin_logical_size(600, 400, 1.0, 1920.0, 1080.0), (600.0, 400.0));
+        assert_eq!(pin_logical_size(600, 400, 1.5, 1920.0, 1080.0), (400.0, 266.66666));
+        assert_eq!(pin_logical_size(600, 400, 2.0, 1920.0, 1080.0), (300.0, 200.0));
+
+        let (cw, ch) = pin_logical_size(4000, 2000, 1.0, 1000.0, 1000.0);
+        assert!((cw - 720.0).abs() < 0.01 && (ch - 360.0).abs() < 0.01, "got {cw}x{ch}");
+    }
+
+    #[test]
+    fn opacity_cycles_between_full_three_quarters_and_half() {
+        assert_eq!(opacity_for_step(0), 1.0);
+        assert_eq!(opacity_for_step(1), 0.75);
+        assert_eq!(opacity_for_step(2), 0.50);
     }
 }

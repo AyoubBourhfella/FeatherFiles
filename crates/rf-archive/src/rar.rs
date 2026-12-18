@@ -14,7 +14,7 @@ use super::{ArchiveEntry, ExtractStats, Options, PasswordError, Progress};
 
 /// Opens the archive (any volume of a set), with the password when one is given.
 fn open(path: &Path, opts: &Options) -> Result<rarchive::Archive> {
-    rarchive::Archive::open_with_password(path, opts.pw()).map_err(crate::own::map_err)
+    crate::retry_rarchive_open(|| rarchive::Archive::open_with_password(path, opts.pw())).map_err(crate::own::map_err)
 }
 
 /// The archive, when every member can be extracted; otherwise the reason, for the user.
@@ -43,7 +43,7 @@ pub fn list(path: &Path, opts: &Options) -> Result<Vec<ArchiveEntry>> {
 
 /// Encrypted headers (names hidden) or any encrypted member.
 pub fn needs_password(path: &Path) -> Result<bool> {
-    match rarchive::Archive::open(path) {
+    match crate::retry_rarchive_open(|| rarchive::Archive::open(path)) {
         Ok(a) => Ok(a.needs_password()),
         Err(rarchive::Error::NeedPassword) => Ok(true),
         Err(e) => Err(crate::own::map_err(e)),
@@ -64,7 +64,7 @@ pub fn extract(
         }
         a.verify_password().map_err(crate::own::map_err)?;
     }
-    crate::own::extract(a, dest, &crate::Only::new(&opts.only), progress, cancelled)
+    crate::own::extract(a, dest, &crate::Only::new(&opts.only), None, progress, cancelled)
 }
 
 #[cfg(test)]

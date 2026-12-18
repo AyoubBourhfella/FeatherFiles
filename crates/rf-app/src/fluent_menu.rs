@@ -342,9 +342,9 @@ pub fn show_context_original_icons(menu: Menu, pos: Point<Pixels>, window: &mut 
     show_ex(menu, pos, None, explorer_context, true, None, 0., window, cx)
 }
 
-/// Desktop menus match the Dock's glass in Automatic mode, even when their own window has no glass.
+/// Desktop menus match the Dock's glass in Automatic mode (unless "Flat background" is on), even when their own window has no glass.
 pub fn show_on_glass(menu: Menu, pos: Point<Pixels>, window: &mut Window, cx: &mut App) -> Entity<MenuView> {
-    show_ex(menu, pos, Some(crate::settings::glass_available()), false, false, None, 0., window, cx)
+    show_ex(menu, pos, Some(crate::settings::glass_available() && !crate::dock::look::plain()), false, false, None, 0., window, cx)
 }
 
 /// [`show`] at least `width` wide: a menu of long names (Windows Terminal's profiles, "Developer Command Prompt for VS 18") that
@@ -650,7 +650,7 @@ fn close_inner(restore_window: bool, window: &mut Window, cx: &mut App) {
                         crate::look::window::hwnd_of(window)
                     })
                     .unwrap_or(0);
-                if hwnd != 0 {
+                if hwnd != 0 && !crate::shell::cover::window_ids(cx).contains(&h.main.window_id()) {
                     cx.spawn(async move |_| rf_win::window::bring_to_front_quietly(hwnd)).detach();
                 }
             }
@@ -672,6 +672,11 @@ fn close_inner(restore_window: bool, window: &mut Window, cx: &mut App) {
 /// focus back from the newly opened window).
 fn should_reactivate_menu_owner<T: PartialEq>(menu_reopened: bool, before: &[T], now: &[T]) -> bool {
     !menu_reopened && !now.iter().any(|id| !before.contains(id))
+}
+
+/// Never raise a desktop cover window in front of other apps after closing or running a menu command.
+fn should_reactivate_owner<T: PartialEq>(is_cover: bool, menu_reopened: bool, before: &[T], now: &[T]) -> bool {
+    !is_cover && should_reactivate_menu_owner(menu_reopened, before, now)
 }
 
 /// Runs a menu command in the app window (never in a popup), after the menu is gone.
@@ -707,7 +712,8 @@ fn run_in_main(run: Run, window: &mut Window, cx: &mut App) {
         cx.defer(move |cx| {
             cx.defer(move |cx| {
                 let now: Vec<WindowId> = cx.windows().into_iter().map(|w| w.window_id()).collect();
-                if should_reactivate_menu_owner(host(cx).is_some(), &before, &now) {
+                let is_cover = crate::shell::cover::window_ids(cx).contains(&main.window_id());
+                if should_reactivate_owner(is_cover, host(cx).is_some(), &before, &now) {
                     let hwnd = main.update(cx, |_, window, _| crate::look::window::hwnd_of(window)).unwrap_or(0);
                     if hwnd != 0 {
                         cx.spawn(async move |_| rf_win::window::bring_to_front_quietly(hwnd)).detach();
@@ -821,7 +827,10 @@ fn open_level(
                     rf_win::window::set_rounded_no_border(h.hwnd.get());
                 }
                 rf_win::window::set_dark_mode(h.hwnd.get(), dark);
-                crate::glass::keep_out_of_capture(h.hwnd.get());
+                // Only keep this popup out of capture when glass actually runs; solid/Acrylic popups stay visible on stream.
+                if liquid || rf_win::glass::any_active() {
+                    crate::glass::keep_out_of_capture(h.hwnd.get());
+                }
                 // A submenu never takes the focus, and Windows draws an inactive window's Acrylic flat grey.
                 if !focus {
                     rf_win::window::look_active(h.hwnd.get());
@@ -2134,6 +2143,7 @@ mod tests {
         assert!(should_reactivate_menu_owner(false, &[1u64], &[1]));
         assert!(!should_reactivate_menu_owner(true, &[1u64], &[1]), "another menu opened meanwhile");
         assert!(!should_reactivate_menu_owner(false, &[1u64, 2], &[1, 3]), "new window opened: keep focus on it");
+        assert!(!super::should_reactivate_owner(true, false, &[1u64], &[1]), "desktop cover stays behind other apps");
     }
 
     #[test]

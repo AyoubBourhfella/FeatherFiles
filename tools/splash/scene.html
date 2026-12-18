@@ -3,7 +3,8 @@
 <head>
 <meta charset="utf-8">
 <style>
-  @font-face { font-family: "Bricolage"; src: url(/bricolage.woff2) format("woff2"); font-weight: 200 800; font-stretch: 75% 100%; }
+  /* (no format hint: the repo's own assets/fonts/*.otf can be passed as --font as well as a .woff2) */
+  @font-face { font-family: "Bricolage"; src: url(/bricolage.woff2); font-weight: 200 800; font-stretch: 75% 100%; }
   html, body { margin: 0; background: #000; }
   canvas { display: block; }
 </style>
@@ -27,10 +28,10 @@ const W = 520, H = 300;            // the splash, in pixels
 const FPS = Number(q.get("fps") || 20), LOOP = 3.6;        // seconds: the animation repeats seamlessly
 const FRAMES = Math.round(FPS * LOOP);
 
-// The logo, the same shapes as rustyfiles.com's hero (public/logo.svg).
+// The logo, the same shapes as crates/rf-app/assets/featherfiles.svg: the folder and the feather (in the folder's own units).
 const BACK = "M129.37 0l157.46 0c35.27,0 65.63,12.57 90.57,37.52l14.27 14.27c24.94,24.94 55.3,37.52 90.57,37.52l415.66 0c70.55,0 128.09,57.54 128.09,128.09l0 574.32c0,70.55 -57.54,128.09 -128.09,128.09l-768.54 0c-70.55,0 -128.09,-57.54 -128.09,-128.09l0 -663.63c0,-70.55 57.54,-128.09 128.09,-128.09z";
 const FRONT = "M129.37 159.36l768.54 0c70.55,0 128.09,57.54 128.09,128.09l0 504.27c0,70.55 -57.54,128.09 -128.09,128.09l-768.54 0c-70.55,0 -128.09,-57.54 -128.09,-128.09l0 -504.27c0,-70.55 57.54,-128.09 128.09,-128.09z";
-const BOLT = "M4 14a1 1 0 0 1-.78-1.63l9.9-10.2a.5.5 0 0 1 .86.46l-1.92 6.02A1 1 0 0 0 13 10h7a1 1 0 0 1 .78 1.63l-9.9 10.2a.5.5 0 0 1-.86-.46l1.92-6.02A1 1 0 0 0 11 14z";
+const FEATHER = "M770 282C628 292 496 364 416 480l72 6-94 58c-22 36-38 74-48 114l-78 90c-9 10-8 25 2 34 10 9 25 8 34-2l70-80c42-10 82-28 118-52l62-98-14 68c122-82 204-202 230-336z";
 
 // seeded randomness: the same frames every run
 let seed = 7;
@@ -60,25 +61,25 @@ const extrudeShapes = (shapes, depth, bevel, segments = 6) => {
   g.computeVertexNormals();
   return g;
 };
-const boltShapes = (scale = 1) => shapesOf(BOLT).map((sh) => {
-  const pts = sh.getPoints(48).map((v) => new THREE.Vector2(v.x * 26 + 201, v.y * 26 + 227.5));
+const boltShapes = (scale = 1) => shapesOf(FEATHER).map((sh) => {
+  const pts = sh.getPoints(48).map((v) => new THREE.Vector2(v.x, v.y));
   const c = pts.reduce((a, v) => a.add(v), new THREE.Vector2()).divideScalar(pts.length);
   return new THREE.Shape(pts.map((v) => v.clone().sub(c).multiplyScalar(scale).add(c)));
 });
 
 const logo = new THREE.Group();
-const back = new THREE.Mesh(extrudeShapes(shapesOf(BACK), 70, 14), new THREE.MeshPhysicalMaterial({ color: 0x4a4a52, roughness: 0.42, metalness: 0.35, clearcoat: 0.6, clearcoatRoughness: 0.35 }));
+const back = new THREE.Mesh(extrudeShapes(shapesOf(BACK), 70, 14), new THREE.MeshPhysicalMaterial({ color: 0x374357, roughness: 0.42, metalness: 0.35, clearcoat: 0.6, clearcoatRoughness: 0.35 }));
 back.position.z = -80;
 const panel = shapesOf(FRONT);
 for (const hole of boltShapes(1.04)) panel[0].holes.push(new THREE.Path(hole.getPoints()));
-const front = new THREE.Mesh(extrudeShapes(panel, 70, 18), new THREE.MeshPhysicalMaterial({ color: 0x17171b, roughness: 0.36, metalness: 0.5, clearcoat: 1, clearcoatRoughness: 0.2 }));
+const front = new THREE.Mesh(extrudeShapes(panel, 70, 18), new THREE.MeshPhysicalMaterial({ color: 0x141b24, roughness: 0.36, metalness: 0.5, clearcoat: 1, clearcoatRoughness: 0.2 }));
 front.position.z = 10;
 const boltGeo = extrudeShapes(boltShapes(0.98), 40, 3, 3);
 boltGeo.computeBoundingBox();
 const bb = boltGeo.boundingBox;
 {
   const pos = boltGeo.getAttribute("position");
-  const top = new THREE.Color(0xffd2a6), bottom = new THREE.Color(0xff5a0a), c = new THREE.Color();
+  const top = new THREE.Color(0xe0f2fe), bottom = new THREE.Color(0x0284c7), c = new THREE.Color();
   const colors = new Float32Array(pos.count * 3);
   for (let i = 0; i < pos.count; i++) {
     c.copy(top).lerp(bottom, (pos.getY(i) - bb.min.y) / (bb.max.y - bb.min.y));
@@ -86,7 +87,7 @@ const bb = boltGeo.boundingBox;
   }
   boltGeo.setAttribute("color", new THREE.BufferAttribute(colors, 3));
 }
-const boltMat = new THREE.MeshStandardMaterial({ color: 0xffffff, vertexColors: true, emissive: 0xff5a10, emissiveIntensity: 2.0, roughness: 0.3, metalness: 0.05 });
+const boltMat = new THREE.MeshStandardMaterial({ color: 0xffffff, vertexColors: true, emissive: 0x38bdf8, emissiveIntensity: 2.0, roughness: 0.3, metalness: 0.05 });
 const bolt = new THREE.Mesh(boltGeo, boltMat);
 bolt.position.z = -2;
 logo.add(back, front, bolt);
@@ -108,24 +109,24 @@ anchor.position.set((LOGO_X - W / 2) * wpp, -(LOGO_Y - H / 2) * wpp, 0);
 anchor.scale.setScalar((LOGO_PX * wpp) / Math.max(size.x, size.y));
 
 scene.add(new THREE.AmbientLight(0xffffff, 0.22));
-const key = new THREE.DirectionalLight(0xfff2e6, 2.2); key.position.set(-900, 1200, 1600); scene.add(key);
-const rim = new THREE.DirectionalLight(0xff7a2e, 3.4); rim.position.set(1200, -400, -900); scene.add(rim);
-const slot = new THREE.PointLight(0xff7a2a, 5, 150, 2); slot.position.set(boltCentre.x, boltCentre.y, 70); pivot.add(slot);
-const spill = new THREE.PointLight(0xff6a1a, 1.4, 520, 2); spill.position.set(boltCentre.x, boltCentre.y, 220); pivot.add(spill);
+const key = new THREE.DirectionalLight(0xeef6ff, 2.2); key.position.set(-900, 1200, 1600); scene.add(key);
+const rim = new THREE.DirectionalLight(0x7dd3fc, 3.4); rim.position.set(1200, -400, -900); scene.add(rim);
+const slot = new THREE.PointLight(0x38bdf8, 5, 150, 2); slot.position.set(boltCentre.x, boltCentre.y, 70); pivot.add(slot);
+const spill = new THREE.PointLight(0x38bdf8, 1.4, 520, 2); spill.position.set(boltCentre.x, boltCentre.y, 220); pivot.add(spill);
 
-// the ember ribbon sweeping behind, across the whole splash
+// the sky-blue ribbon sweeping behind, across the whole splash
 const curve = new THREE.CatmullRomCurve3([
   new THREE.Vector3(-1700, -560, -260), new THREE.Vector3(-1000, -400, -200), new THREE.Vector3(-480, -40, -320),
   new THREE.Vector3(120, 60, -380), new THREE.Vector3(700, 300, -300), new THREE.Vector3(1300, 520, -220), new THREE.Vector3(2000, 640, -260),
 ].map((v) => v.multiplyScalar(1.15)));
-const ribbon = new THREE.Mesh(new THREE.TubeGeometry(curve, 400, 3.2, 8, false), new THREE.MeshBasicMaterial({ color: new THREE.Color(1, 0.38, 0.08).multiplyScalar(2.4) }));
+const ribbon = new THREE.Mesh(new THREE.TubeGeometry(curve, 400, 3.2, 8, false), new THREE.MeshBasicMaterial({ color: new THREE.Color(0.22, 0.74, 0.97).multiplyScalar(2.4) }));
 ribbon.position.set(0, -60, 0);
 scene.add(ribbon);
-const runner = new THREE.Mesh(new THREE.SphereGeometry(7, 16, 16), new THREE.MeshBasicMaterial({ color: new THREE.Color(1, 0.75, 0.45).multiplyScalar(9) }));
+const runner = new THREE.Mesh(new THREE.SphereGeometry(7, 16, 16), new THREE.MeshBasicMaterial({ color: new THREE.Color(0.75, 0.92, 1).multiplyScalar(9) }));
 // (the spark that runs along the ribbon on the site stays out: crossing the whole picture, it
 // would change every pixel row of every frame and triple the GIF)
 
-// embers rising off the bolt: each repeats a whole number of times per loop
+// sparks rising off the feather: each repeats a whole number of times per loop
 const sprite = (() => {
   const c = document.createElement("canvas"); c.width = c.height = 64;
   const g = c.getContext("2d");
@@ -195,7 +196,7 @@ function frame(t) {
     sp[i * 3 + 1] = e.y + e.vy * age;
     sp[i * 3 + 2] = e.z + e.vz * age;
     const fade = Math.sin(Math.min(life * 1.4, 1) * Math.PI) * (1 - life);
-    ember.setRGB(1, 0.45 - life * 0.25, 0.12 - life * 0.1).multiplyScalar(3.5 * fade);
+    ember.setRGB(0.3 - life * 0.15, 0.78 - life * 0.25, 1).multiplyScalar(3.5 * fade);
     ember.toArray(sc, i * 3);
   }
   sparkGeo.attributes.position.needsUpdate = true;
@@ -205,22 +206,26 @@ function frame(t) {
   ctx.drawImage(renderer.domElement, 0, 0);
   ctx.save();
   ctx.scale(SCALE, SCALE);
-  ctx.font = "700 50px Bricolage";
+  // "FeatherFiles" is longer than the old name: a little smaller, so it fits beside the logo
+  ctx.font = "700 42px Bricolage";
   ctx.letterSpacing = "-1px";
   ctx.textBaseline = "alphabetic";
+  const TX = 256, TY = 163;
   // a soft dark halo first, so the ribbon fades out behind the letters instead of crossing them
   ctx.shadowColor = "rgba(0,0,0,0.95)";
   ctx.shadowBlur = 16 * SCALE;
   ctx.fillStyle = "#000";
-  for (let k = 0; k < 3; k++) ctx.fillText("rustyfiles", 268, 166);
+  for (let k = 0; k < 3; k++) ctx.fillText("FeatherFiles", TX, TY);
   ctx.shadowBlur = 0;
   ctx.fillStyle = "#f2f0ec";
-  ctx.fillText("rustyfiles", 268, 166);
+  ctx.fillText("Feather", TX, TY);
+  ctx.fillStyle = "#38bdf8";
+  ctx.fillText("Files", TX + ctx.measureText("Feather").width, TY);
   ctx.restore();
   return out.toDataURL("image/png");
 }
 
-await document.fonts.load("700 50px Bricolage");
+await document.fonts.load("700 42px Bricolage");
 if (q.has("still")) {
   frame(Number(q.get("still")));
 } else {

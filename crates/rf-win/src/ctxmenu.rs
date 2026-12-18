@@ -246,20 +246,93 @@ impl Drop for AttachedSite {
     }
 }
 
+fn attach_background_site(cm: &IContextMenu, folder: IShellFolder, dir: &Path, pidl: &Pidl) -> Option<AttachedSite> {
+    use windows::Win32::UI::Shell::SHCreateItemFromParsingName;
+    let dir_w = wide(dir);
+    let item = unsafe { SHCreateItemFromParsingName::<_, _, IShellItem>(PCWSTR(dir_w.as_ptr()), None) }
+        .or_else(|_| unsafe { SHCreateItemFromIDList::<IShellItem>(pidl.0) })
+        .ok()?;
+    let ows = cm.cast::<IObjectWithSite>().ok()?;
+    let site: IServiceProvider = BackgroundSite { folder, item }.into();
+    unsafe { ows.SetSite(&site) }.ok()?;
+    Some(AttachedSite(ows))
+}
+
+fn folder_for_pidl(pidl: &Pidl) -> anyhow::Result<IShellFolder> {
+    // `C:\Users\<name>\Desktop` can resolve to the empty root Desktop PIDL, which binds directly via `SHGetDesktopFolder`.
+    let is_root = !pidl.0.is_null() && unsafe { (*pidl.0).mkid.cb == 0 };
+    if is_root {
+        Ok(unsafe { windows::Win32::UI::Shell::SHGetDesktopFolder()? })
+    } else {
+        Ok(unsafe { SHBindToObject(None, pidl.0, None)? })
+    }
+}
+
 fn menu_for_background(owner: HWND, dir: &Path) -> anyhow::Result<(IContextMenu, Option<AttachedSite>)> {
     let pidl = parse(dir)?;
-    let sf: IShellFolder = unsafe { SHBindToObject(None, pidl.0, None)? };
+    let sf = folder_for_pidl(&pidl)?;
     let cm: IContextMenu = unsafe { sf.CreateViewObject(owner)? };
-    let mut attached = None;
-    if let Ok(item) = unsafe { SHCreateItemFromIDList::<IShellItem>(pidl.0) }
-        && let Ok(ows) = cm.cast::<IObjectWithSite>()
-    {
-        let site: IServiceProvider = BackgroundSite { folder: sf, item }.into();
-        if unsafe { ows.SetSite(&site) }.is_ok() {
-            attached = Some(AttachedSite(ows));
+    let attached = attach_background_site(&cm, sf, dir, &pidl);
+    Ok((cm, attached))
+}
+
+/// Opens `HKCR\Directory\Background` and `HKCR\DesktopBackground` so right-clicking the Desktop loads both
+/// folder-background shell extensions (VS Code, Git, TreeSize…) and desktop-specific entries (issue: missing desktop handlers).
+fn menu_for_desktop_background(owner: HWND, dir: &Path) -> anyhow::Result<(IContextMenu, Option<AttachedSite>)> {
+    use std::mem::ManuallyDrop;
+    use windows::Win32::System::Registry::{HKEY, HKEY_CLASSES_ROOT, KEY_READ, RegCloseKey, RegOpenKeyExW};
+    use windows::Win32::UI::Shell::{DEFCONTEXTMENU, SHCreateDefaultContextMenu};
+
+    struct RegKeys(Vec<HKEY>);
+    impl Drop for RegKeys {
+        fn drop(&mut self) {
+            for k in &self.0 {
+                unsafe {
+                    let _ = RegCloseKey(*k);
+                }
+            }
         }
     }
-    Ok((cm, attached))
+
+    let mut keys = RegKeys(Vec::with_capacity(2));
+    for subkey in ["Directory\\Background", "DesktopBackground"] {
+        let subkey_w = wide(subkey);
+        let mut hkey = HKEY::default();
+        if unsafe { RegOpenKeyExW(HKEY_CLASSES_ROOT, PCWSTR(subkey_w.as_ptr()), Some(0), KEY_READ, &mut hkey) }.is_ok() {
+            keys.0.push(hkey);
+        }
+    }
+    if keys.0.is_empty() {
+        return menu_for_background(owner, dir);
+    }
+
+    let pidl = parse(dir)?;
+    let sf = folder_for_pidl(&pidl)?;
+    let mut dcm = DEFCONTEXTMENU {
+        hwnd: owner,
+        pcmcb: ManuallyDrop::new(None),
+        pidlFolder: pidl.0,
+        psf: ManuallyDrop::new(Some(sf.clone())),
+        cidl: 0,
+        apidl: std::ptr::null_mut(),
+        punkAssociationInfo: ManuallyDrop::new(None),
+        cKeys: keys.0.len() as u32,
+        aKeys: keys.0.as_ptr(),
+    };
+    let cm = unsafe { SHCreateDefaultContextMenu::<IContextMenu>(&dcm) };
+    unsafe {
+        ManuallyDrop::drop(&mut dcm.psf);
+    }
+    match cm {
+        Ok(cm) => {
+            let attached = attach_background_site(&cm, sf, dir, &pidl);
+            Ok((cm, attached))
+        }
+        Err(e) => {
+            log::debug!("desktop background DEFCONTEXTMENU failed ({e}); falling back to view object");
+            menu_for_background(owner, dir)
+        }
+    }
 }
 
 /// Must be called on the shell STA thread (see `sta::run`) with its owner window.
@@ -299,6 +372,18 @@ pub fn show_for_background(
     run_menu(owner, &cm, Some(dir), &[], screen, extended, false, extra)
 }
 
+/// Background (empty space) menu of the Desktop, combining both `Directory\Background` and `DesktopBackground`.
+pub fn show_for_desktop_background(
+    owner: HWND,
+    dir: &Path,
+    screen: (i32, i32),
+    extended: bool,
+    extra: &[ExtraItem],
+) -> anyhow::Result<MenuOutcome> {
+    let (cm, _site) = menu_for_desktop_background(owner, dir)?;
+    run_menu(owner, &cm, Some(dir), &[], screen, extended, false, extra)
+}
+
 // ---------- the shell menu as data (rendered by the app's own Fluent menu) ----------
 
 /// What a shell menu is built for.
@@ -310,6 +395,8 @@ pub enum ShellTarget {
     One(PathBuf),
     /// The empty area of a folder.
     Background(PathBuf),
+    /// The empty area of the Desktop (`Directory\Background` + `DesktopBackground`).
+    DesktopBackground(PathBuf),
 }
 
 /// A menu bitmap as top-down BGRA rows (premultiplied, as the shell hands them out).
@@ -412,7 +499,7 @@ fn working_dir(target: &ShellTarget) -> Option<PathBuf> {
         ShellTarget::Items(items) => items.first().and_then(|p| p.parent()).map(Path::to_path_buf),
         // (a drive root has no parent: it is its own folder)
         ShellTarget::One(item) => Some(item.parent().map_or_else(|| item.clone(), Path::to_path_buf)),
-        ShellTarget::Background(dir) => Some(dir.clone()),
+        ShellTarget::Background(dir) | ShellTarget::DesktopBackground(dir) => Some(dir.clone()),
     }
 }
 
@@ -425,7 +512,7 @@ fn open_with_ext(target: &ShellTarget) -> Option<String> {
             items.iter().all(|p| ext(p).as_ref() == Some(&first)).then_some(first)
         }
         ShellTarget::One(item) => ext(item),
-        ShellTarget::Background(_) => None,
+        ShellTarget::Background(_) | ShellTarget::DesktopBackground(_) => None,
     }
 }
 
@@ -510,6 +597,10 @@ fn context_menu_for(owner: HWND, target: &ShellTarget) -> anyhow::Result<(IConte
         ShellTarget::One(item) => (menu_for_one(owner, item)?, false, None),
         ShellTarget::Background(dir) => {
             let (cm, site) = menu_for_background(owner, dir)?;
+            (cm, false, site)
+        }
+        ShellTarget::DesktopBackground(dir) => {
+            let (cm, site) = menu_for_desktop_background(owner, dir)?;
             (cm, false, site)
         }
     })
@@ -764,7 +855,7 @@ fn target_items(target: &ShellTarget) -> Vec<PathBuf> {
     match target {
         ShellTarget::Items(v) => v.clone(),
         ShellTarget::One(p) => vec![p.clone()],
-        ShellTarget::Background(_) => Vec::new(),
+        ShellTarget::Background(_) | ShellTarget::DesktopBackground(_) => Vec::new(),
     }
 }
 
@@ -818,9 +909,12 @@ fn invoke_offset(owner: HWND, cm: &IContextMenu, dir: Option<&Path>, items: &[Pa
         ptInvoke: POINT { x, y },
         ..Default::default()
     };
-    unsafe { cm.InvokeCommand(&info as *const _ as *const CMINVOKECOMMANDINFO) }
-        .map(|_| MenuOutcome::Invoked(verb))
-        .map_err(Into::into)
+    unsafe {
+        let _ = windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(windows::Win32::UI::WindowsAndMessaging::ASFW_ANY);
+        cm.InvokeCommand(&info as *const _ as *const CMINVOKECOMMANDINFO)
+    }
+    .map(|_| MenuOutcome::Invoked(verb))
+    .map_err(Into::into)
 }
 
 /// Parses a Win32 menu item label such as `"&Open\tCtrl+O"` or `"반디집(&G)"` into
@@ -1466,13 +1560,15 @@ mod tests {
 
     #[test]
     fn open_with_is_for_the_items_one_extension() {
-        use super::{ShellTarget, open_with_ext};
+        use super::{ShellTarget, open_with_ext, working_dir};
         use std::path::PathBuf;
         let items = |v: &[&str]| ShellTarget::Items(v.iter().map(PathBuf::from).collect());
         assert_eq!(open_with_ext(&items(&[r"C:\a\x.JPG", r"C:\a\y.jpg"])), Some(".jpg".into()));
         assert_eq!(open_with_ext(&items(&[r"C:\a\x.jpg", r"C:\a\y.png"])), None);
         assert_eq!(open_with_ext(&items(&[r"C:\a\folder"])), None);
         assert_eq!(open_with_ext(&ShellTarget::Background(PathBuf::from(r"C:\a"))), None);
+        assert_eq!(open_with_ext(&ShellTarget::DesktopBackground(PathBuf::from(r"C:\a"))), None);
+        assert_eq!(working_dir(&ShellTarget::DesktopBackground(PathBuf::from(r"C:\Users\me\Desktop"))), Some(PathBuf::from(r"C:\Users\me\Desktop")));
     }
 
     /// Issue 1198: only a picture without one transparent pixel is taken for a plated logo.

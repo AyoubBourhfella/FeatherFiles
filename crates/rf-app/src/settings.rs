@@ -1243,6 +1243,9 @@ pub struct Settings {
     /// Freeze the glass of this app's windows while they are not in front: the last picture stays and nothing is captured or drawn for
     /// the window until it is in front again or the pointer is over it (`rf_win::glass::set_freeze_when_behind`). Off by default.
     pub hg_freeze_behind: bool,
+    /// Allow falling back to `WDA_EXCLUDEFROMCAPTURE` when Windows 11 24H2 per-session exclusion (`SetWindowExclusionList`) is
+    /// unavailable (`rf_win::glass::set_allow_capture_exclusion`). Off by default so windows, dock, and menus remain visible in screen sharing.
+    pub glass_allow_capture_exclusion: bool,
     /// Pointer motion blur: fading copies of the pointer along its path while the mouse moves fast, on every screen and over every
     /// program, drawn by a helper process (`cursor_blur`; the design: notes/design/2026-12-13-imlec-bulanikligi.md). Off by default.
     pub cursor_blur: bool,
@@ -3022,6 +3025,7 @@ impl Settings {
             rf_win::glass::set_tint_opacity_override(self.dock_opacity.map(|v| f32::from(v.min(100)) / 100.0));
         }
         rf_win::glass::set_freeze_when_behind(self.hg_freeze_behind || low);
+        rf_win::glass::set_allow_capture_exclusion(self.glass_allow_capture_exclusion);
         gpui_windows::SMOOTH_SCROLL.store(self.smooth_scroll && !low, Ordering::Relaxed);
         WINDOWS_FILE_EXPLORER_THEME.store(self.windows_file_explorer_theme, Ordering::Relaxed);
         COMPACT_WINDOW.store(self.compact_window, Ordering::Relaxed);
@@ -4260,8 +4264,10 @@ dock_own_notifications = 3
             game_mode_apps: "game.exe".into(),
             game_mode_ignored_apps: "chrome.exe".into(),
             battery_low_resource: true,
+            glass_allow_capture_exclusion: true,
             ..Default::default()
         };
+        assert!(!Settings::default().glass_allow_capture_exclusion);
         let s2_back = Settings::parse_lenient(&toml::to_string_pretty(&s2).unwrap()).unwrap();
         assert!(s2_back.snip_printscreen);
         assert_eq!(s2_back.snip_hotkey, "ctrl-alt-s");
@@ -4271,5 +4277,6 @@ dock_own_notifications = 3
         assert_eq!(s2_back.game_mode_apps, "game.exe");
         assert_eq!(s2_back.game_mode_ignored_apps, "chrome.exe");
         assert!(s2_back.battery_low_resource);
+        assert!(s2_back.glass_allow_capture_exclusion);
     }
 }

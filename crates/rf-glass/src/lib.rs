@@ -373,6 +373,8 @@ pub(crate) enum Cmd {
     RevealStart,
     /// Cross-process snip reveal ended: restore `WDA_EXCLUDEFROMCAPTURE`, flush DWM, and resume capture.
     RevealEnd,
+    /// The "allow hiding windows from screen capture when session exclusion is unavailable" setting changed.
+    CaptureExclusionChanged,
 }
 
 impl Cmd {
@@ -392,6 +394,7 @@ impl Cmd {
             Cmd::ScanNow => "scan",
             Cmd::RevealStart => "reveal_start",
             Cmd::RevealEnd => "reveal_end",
+            Cmd::CaptureExclusionChanged => "capture_exclusion_changed",
         }
     }
 }
@@ -427,6 +430,9 @@ pub(crate) fn set_revealing(on: bool) {
 static TINT_OPACITY_OVERRIDE: Mutex<Option<f32>> = Mutex::new(None);
 /// The setting "freeze the glass while not in front" (see [`set_freeze_when_behind`]).
 static FREEZE_BEHIND: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Whether the engine may fall back to `WDA_EXCLUDEFROMCAPTURE` (`CaptureMode::Affinity`) when Windows 11 24H2 per-session exclusion
+/// (`SetWindowExclusionList`) is unavailable. Off by default so windows, dock, and menus remain visible in Discord/OBS screen sharing.
+static ALLOW_CAPTURE_EXCLUSION: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// Other windows of ours (menus, flyouts, the Properties window, the preview pane's host) that asked to stay out of the screen capture.
 /// The exclusion only exists while some window has glass. With `CaptureMode::Affinity` it is applied when the first one gets it and
 /// lifted when the last one lets go, so a window that outlives the glass does not stay invisible to screenshots and screen sharing; with
@@ -838,6 +844,23 @@ pub fn freeze_when_behind() -> bool {
     FREEZE_BEHIND.load(Ordering::Acquire)
 }
 
+/// Sets whether HyperGlass may fall back to `WDA_EXCLUDEFROMCAPTURE` (`CaptureMode::Affinity`) when Windows 11 24H2 per-session
+/// exclusion is unavailable. Off by default so the app, dock, and menus remain visible in screen-sharing apps such as Discord.
+pub fn set_allow_capture_exclusion(on: bool) {
+    if ALLOW_CAPTURE_EXCLUSION.swap(on, Ordering::AcqRel) != on {
+        send_if_running(Cmd::CaptureExclusionChanged);
+    }
+}
+
+/// Whether `WDA_EXCLUDEFROMCAPTURE` fallback is allowed when per-session exclusion is unavailable.
+pub fn allow_capture_exclusion() -> bool {
+    ALLOW_CAPTURE_EXCLUSION.load(Ordering::Acquire)
+}
+
+pub(crate) fn affinity_fallback_allowed(allow_exclusion: bool) -> bool {
+    allow_exclusion
+}
+
 /// The windows whose glass is not in front right now (behind or frozen), as the engine last saw them. Written by the engine, read by
 /// [`pointer_over`].
 static NOT_FRONT: Mutex<BTreeSet<isize>> = Mutex::new(BTreeSet::new());
@@ -1038,4 +1061,16 @@ pub fn simulate_slide(from: [f32; 4], to: [f32; 4], hz: f32) -> Vec<[f32; 4]> {
 #[cfg(test)]
 fn engine_started() -> bool {
     engine().is_some()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn capture_exclusion_fallback_is_off_by_default() {
+        assert!(!allow_capture_exclusion());
+        assert!(!affinity_fallback_allowed(false));
+        assert!(affinity_fallback_allowed(true));
+    }
 }

@@ -2608,6 +2608,14 @@ fn backdrop_card(p: &Palette, s: &Settings) -> AnyElement {
                 sw("solid-cleartype", p, s.solid_cleartype, |s, v| s.solid_cleartype = v),
             ))
         })
+        .when(s.backdrop_in_use() == BackdropPref::Glass || crate::glass::forced() || s.dock_enabled, |d| {
+            d.child(sub(
+                p,
+                t!("Eski Windows'ta HyperGlass için ekran paylaşımından gizle"),
+                Some(t!("Kapalıyken Discord ve ekran kaydı uygulamalarında pencere, Dock ve menüler her zaman görünür kalır (gerekirse Acrylic/Mica kullanılır). Açıkken Windows 11 24H2 öncesi sürümlerde HyperGlass kullanılır ama pencereler ekran paylaşımında görünmez.")),
+                sw("glass-allow-capture-exclusion", p, s.glass_allow_capture_exclusion, |s, v| s.glass_allow_capture_exclusion = v),
+            ))
+        })
         .into_any_element()
 }
 

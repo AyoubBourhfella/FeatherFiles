@@ -1222,6 +1222,11 @@ impl Engine {
             Cmd::ScanNow => self.scan_now = true,
             Cmd::RevealStart => self.begin_reveal(),
             Cmd::RevealEnd => self.end_reveal(),
+            Cmd::CaptureExclusionChanged => {
+                if !super::allow_capture_exclusion() && self.mode == CaptureMode::Affinity {
+                    self.deny_affinity("capture exclusion disabled by setting");
+                }
+            }
         }
     }
 
@@ -1764,6 +1769,10 @@ impl Engine {
     /// Desktop Duplication with the display-affinity exclusion from now on: the flag goes on every window of ours that must stay out of the
     /// picture BEFORE any capture is made, and the sessions (if there are any) are closed. `fell_back`: a session was in use and failed.
     fn use_affinity(&mut self, why: &str, fell_back: bool, failure: bool) {
+        if !super::affinity_fallback_allowed(super::allow_capture_exclusion()) {
+            self.deny_affinity(why);
+            return;
+        }
         if fell_back {
             log::info!("glass: the capture session failed ({why}); falling back to Desktop Duplication, rustyfiles windows are hidden from screenshots and recordings");
         } else {
@@ -1788,6 +1797,18 @@ impl Engine {
         if self.reveal.is_none() {
             self.reveal = AffinityReveal::start();
         }
+    }
+
+    /// Keeps windows visible in screen sharing instead of switching to `WDA_EXCLUDEFROMCAPTURE` when session exclusion is unavailable.
+    fn deny_affinity(&mut self, why: &str) {
+        log::info!("glass: keeping windows visible in screen sharing ({why}); falling back to Acrylic/Mica");
+        let mut all: Vec<isize> = self.wins.keys().copied().collect();
+        all.extend(self.excl.extras().iter().copied());
+        all.extend(super::extras_snapshot());
+        for h in all {
+            super::clear_affinity(h);
+        }
+        self.fail_all(&format!("screen-sharing visibility kept ({why})"));
     }
 
     /// Freezes glass drawing on the last presented frame and lifts `WDA_EXCLUDEFROMCAPTURE` while Rustyfiles's snip grabs the screen.
@@ -2985,5 +3006,16 @@ mod tests {
         e.command(Cmd::LookChanged);
         assert_eq!(e.turns.commands.get("care"), Some(&2));
         assert_eq!(e.turns.commands.get("look"), Some(&1));
+    }
+
+    #[test]
+    fn affinity_is_refused_and_cleared_when_capture_exclusion_is_disabled() {
+        let mut e = idle_engine(CaptureMode::Session);
+        e.use_affinity("no session", false, false);
+        assert_eq!(e.mode, CaptureMode::Off);
+
+        let mut e = idle_engine(CaptureMode::Affinity);
+        e.command(Cmd::CaptureExclusionChanged);
+        assert_eq!(e.mode, CaptureMode::Off);
     }
 }

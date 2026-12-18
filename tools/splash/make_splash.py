@@ -1,7 +1,8 @@
 """Makes crates/rf-app/assets/splash.gif, the animated picture the installer and the updater show.
 
-The scene (scene.html) is rustyfiles.com's 3-D hero logo (the same shapes, materials, light and
-bloom) with the name in Bricolage Grotesque, rendered frame by frame in headless Chrome, then:
+The scene (scene.html) is the FeatherFiles logo in 3-D (the folder and the sky-blue feather of
+assets/featherfiles.svg, with light and bloom) and the name in Bricolage Grotesque, rendered frame
+by frame in headless Chrome, then:
 the background outside the moving logo is frozen (bloom changes it by a few levels each frame,
 which would make the GIF rewrite every pixel), one 128-colour palette, ordered dithering (stable
 from frame to frame), 15 frames a second. About 1.3 MB; the loop is seamless.
@@ -9,11 +10,11 @@ from frame to frame), 15 frames a second. About 1.3 MB; the loop is seamless.
     python tools/splash/make_splash.py --three <path to node_modules/three> --font <Bricolage .woff2>
 
 With --webp (and --fps 30): crates/rf-app/assets/splash.webp, the same scene in full colour at
-twice the size and 30 frames a second, which rustyfiles' own update window plays (Velopack's
+twice the size and 30 frames a second, which FeatherFiles' own update window plays (Velopack's
 installer splash takes a GIF; --gif none leaves splash.gif alone).
 
-Needs node, Chrome, ffmpeg and Pillow. three comes from the site (rustyfilescom/node_modules/three);
-the font from Google Fonts (Bricolage Grotesque, OFL) or the site's build.
+Needs node, Chrome, ffmpeg and Pillow. three is the three.js package (node_modules/three); the font
+can be crates/rf-app/assets/fonts/BricolageGrotesque96pt-SemiBold.otf (OFL) or a .woff2 of it.
 """
 
 import argparse

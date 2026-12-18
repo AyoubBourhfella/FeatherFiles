@@ -79,6 +79,8 @@ static CAPTURING: AtomicBool = AtomicBool::new(false);
 static SESSION_UP: AtomicBool = AtomicBool::new(false);
 /// Threads that are cutting and copying (between the release and the notice).
 pub(crate) static WORKING: AtomicUsize = AtomicUsize::new(0);
+/// Open pinned screenshot windows (kept alive in `--snip` without blocking new snips).
+pub(crate) static PINNED: AtomicUsize = AtomicUsize::new(0);
 /// This process is `--snip`: it ends when the snip is over.
 static STANDALONE: AtomicBool = AtomicBool::new(false);
 /// Delay timer (in seconds: 0, 3, or 5) chosen on the snip toolbar.
@@ -202,6 +204,7 @@ impl Global for NoticeHost {}
 /// A snip is over; a `--snip` process has nothing more to do when nothing of it is left.
 fn ended(cx: &mut App) {
     if STANDALONE.load(Ordering::Relaxed)
+        && PINNED.load(Ordering::Relaxed) == 0
         && plan::nothing_left(CAPTURING.load(Ordering::Relaxed), WORKING.load(Ordering::Relaxed), cx.has_global::<Session>(), cx.has_global::<NoticeHost>())
     {
         cx.quit();
@@ -216,6 +219,15 @@ fn work_begin() {
 /// ... to here.
 pub(crate) fn work_end(cx: &mut App) {
     WORKING.fetch_sub(1, Ordering::Relaxed);
+    ended(cx);
+}
+
+pub(crate) fn pin_begin() {
+    PINNED.fetch_add(1, Ordering::Relaxed);
+}
+
+pub(crate) fn pin_end(cx: &mut App) {
+    PINNED.fetch_sub(1, Ordering::Relaxed);
     ended(cx);
 }
 
