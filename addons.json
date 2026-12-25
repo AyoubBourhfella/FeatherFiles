@@ -87,8 +87,8 @@
       "files": {
         "x64": {
           "url": "https://github.com/AyoubBourhfella/rustynet/releases/download/v0.1.0/rustynet-0.1.0-x64.zip",
-          "sha256": "679f38bee94e74e11de4d5e8c2df743bf53aa788880c62236c535dba08dfa55e",
-          "size": 9451654
+          "sha256": "d48962cce070d76bef6c94d340a1251561d1a3e5dcee7a5c4c7d3e27c3c7e077",
+          "size": 9975707
         }
       }
     }
