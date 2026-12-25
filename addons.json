@@ -75,6 +75,22 @@
           "size": 14308283
         }
       }
+    },
+    {
+      "id": "rustynet",
+      "name": "RustyNet",
+      "version": "0.1.0",
+      "license": "MIT",
+      "by": "rustyfiles",
+      "source": "https://github.com/AyoubBourhfella/rustynet",
+      "experimental": true,
+      "files": {
+        "x64": {
+          "url": "https://github.com/AyoubBourhfella/rustynet/releases/download/v0.1.0/rustynet-0.1.0-x64.zip",
+          "sha256": "679f38bee94e74e11de4d5e8c2df743bf53aa788880c62236c535dba08dfa55e",
+          "size": 9451654
+        }
+      }
     }
   ]
 }

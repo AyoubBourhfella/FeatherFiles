@@ -208,6 +208,9 @@ impl GpuProbe {
     }
 }
 
+/// Minimum interval between expensive PDH `\GPU Engine(*)\Utilization Percentage` collections.
+const GPU_SAMPLE_EVERY: std::time::Duration = std::time::Duration::from_secs(4);
+
 /// Stateful sampler that computes deltas between consecutive ticks and resets cleanly when paused.
 #[derive(Default)]
 pub struct Sampler {
@@ -215,6 +218,8 @@ pub struct Sampler {
     prev_net: Option<(NetCounters, Instant)>,
     gpu: Option<GpuProbe>,
     gpu_unavailable: bool,
+    last_gpu: Option<f32>,
+    last_gpu_at: Option<Instant>,
 }
 
 impl std::fmt::Debug for Sampler {
@@ -238,11 +243,14 @@ impl Sampler {
         self.prev_net = None;
         self.gpu = None;
         self.gpu_unavailable = false;
+        self.last_gpu = None;
+        self.last_gpu_at = None;
     }
 
     /// Samples the requested subsystems (`want_res`, `want_net`). Disables and resets unused counters.
     pub fn sample(&mut self, want_res: bool, want_net: bool) -> SysMonSample {
         let mut out = SysMonSample::default();
+        let now = Instant::now();
         if want_res {
             out.ram_pct = read_ram_pct();
             if let Some(cur) = read_cpu() {
@@ -255,16 +263,23 @@ impl Sampler {
                     self.gpu_unavailable = true;
                 }
             }
-            if let Some(gpu) = self.gpu.as_mut() {
-                out.gpu_pct = gpu.sample();
+            // PDH GPU Engine(*) enumerates every process's engines; throttle to avoid CPU/DPC spikes.
+            let gpu_due = self.last_gpu_at.is_none_or(|t| now.saturating_duration_since(t) >= GPU_SAMPLE_EVERY);
+            if gpu_due {
+                if let Some(gpu) = self.gpu.as_mut() {
+                    self.last_gpu = gpu.sample();
+                    self.last_gpu_at = Some(now);
+                }
             }
+            out.gpu_pct = self.last_gpu;
         } else {
             self.prev_cpu = None;
             self.gpu = None;
             self.gpu_unavailable = false;
+            self.last_gpu = None;
+            self.last_gpu_at = None;
         }
         if want_net {
-            let now = Instant::now();
             if let Some(cur) = read_net() {
                 if let Some((prev, prev_at)) = self.prev_net {
                     let ms = now.saturating_duration_since(prev_at).as_millis() as u64;

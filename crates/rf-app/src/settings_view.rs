@@ -2608,7 +2608,7 @@ fn backdrop_card(p: &Palette, s: &Settings) -> AnyElement {
                 sw("solid-cleartype", p, s.solid_cleartype, |s, v| s.solid_cleartype = v),
             ))
         })
-        .when(s.backdrop_in_use() == BackdropPref::Glass || crate::glass::forced() || s.dock_enabled, |d| {
+        .when(s.backdrop_in_use() == BackdropPref::Glass || crate::glass::forced(), |d| {
             d.child(sub(
                 p,
                 t!("Eski Windows'ta HyperGlass için ekran paylaşımından gizle"),
@@ -5676,6 +5676,157 @@ mod ext_tests {
     }
 }
 
+/// Runs `job` on a background thread, then waits briefly and refreshes cached `win_services` state.
+fn run_win_service_action<F: FnOnce() + Send + 'static>(cx: &mut App, job: F) {
+    let task = cx.background_executor().spawn(async move {
+        job();
+        std::thread::sleep(std::time::Duration::from_millis(450));
+        rf_win::win_services::refresh_all()
+    });
+    cx.spawn(async move |cx| {
+        let _ = task.await;
+        cx.update(|cx| cx.refresh_windows());
+    })
+    .detach();
+}
+
+/// Probes all Windows component/service states in the background and repaints when done.
+fn refresh_win_services(cx: &mut App) {
+    let task = cx.background_executor().spawn(async move { rf_win::win_services::refresh_all() });
+    cx.spawn(async move |cx| {
+        if task.await {
+            cx.update(|cx| cx.refresh_windows());
+        }
+    })
+    .detach();
+}
+
+/// Builds the Settings card for force-stopping or re-enabling Explorer and background Windows services.
+fn win_services_card(p: &Palette, cx: &mut App) -> AnyElement {
+    use rf_win::win_services::WinTarget;
+
+    if rf_win::win_services::needs_refresh(5_000) {
+        refresh_win_services(cx);
+    }
+
+    let rows_meta: [(WinTarget, &'static str, &'static str, &'static str, bool); 6] = [
+        (WinTarget::Explorer, "svc-explorer", "Windows Explorer", t!("explorer.exe (görev çubuğu ve masaüstü). Durdurursanız bu sayfadan veya Ctrl+Shift+Esc → explorer.exe ile geri açabilirsiniz."), true),
+        (WinTarget::Search, "svc-search", "Windows Search", t!("WSearch hizmeti ve SearchHost.exe (dizin oluşturma). Yönetici izni ister."), false),
+        (WinTarget::SysMain, "svc-sysmain", "SysMain (Superfetch)", t!("Arka plan ön yükleme hizmeti. Yönetici izni ister."), false),
+        (WinTarget::Widgets, "svc-widgets", "Windows Widgets", t!("Widgets.exe ve WidgetService.exe arka plan işlemleri."), false),
+        (WinTarget::GameBar, "svc-gamebar", "Xbox Game Bar", t!("GameBar.exe ve GameBarPresenceWriter.exe işlemleri."), false),
+        (WinTarget::Telemetry, "svc-telemetry", "Telemetry (DiagTrack)", t!("Tanılama ve telemetri hizmeti. Yönetici izni ister."), false),
+    ];
+
+    let ok_dot: Hsla = rgb(0x3ba55d).into();
+    let mut rows = v_flex().py_1();
+    for (target, id, label, desc, confirm_stop) in rows_meta {
+        let meta = rf_win::win_services::info(target);
+        let state = rf_win::win_services::cached_state(target);
+        let stop_id = format!("{id}-stop");
+        let start_id = format!("{id}-start");
+
+        let (dot_color, status_text) = match state {
+            Some(true) => (ok_dot, t!("Çalışıyor")),
+            Some(false) => (p.text_tertiary, t!("Durduruldu")),
+            None => (p.text_tertiary, t!("Kontrol ediliyor…")),
+        };
+        let status_badge = h_flex()
+            .gap_1p5()
+            .items_center()
+            .pr_1()
+            .child(div().w(px(7.)).h(px(7.)).rounded_full().bg(dot_color))
+            .child(div().text_size(px(11.5)).text_color(if state == Some(true) { p.text } else { p.text_tertiary }).child(status_text));
+
+        let mut actions = h_flex().gap_2().items_center().child(status_badge);
+        match state {
+            Some(true) => {
+                actions = actions.child(button(SharedString::from(stop_id), p, t!("Durdur"), move |window, cx| {
+                    if confirm_stop {
+                        crate::prompt::show(
+                            t!("Windows Explorer durdurulsun mu?"),
+                            Some(t!("Windows görev çubuğu ve masaüstü kapanacak. Geri açmak için buradaki Başlat düğmesini veya Ctrl+Shift+Esc → Yeni görev → explorer.exe kullanabilirsiniz.").to_string()),
+                            None,
+                            vec![
+                                crate::prompt::Button::new(t!("Zorla durdur"), crate::prompt::Kind::Danger, move |_, _, cx| {
+                                    run_win_service_action(cx, move || {
+                                        if let Err(e) = rf_win::win_services::stop_target(target) {
+                                            log::warn!("win_services stop {target:?}: {e}");
+                                        }
+                                    });
+                                    Ok(())
+                                }),
+                                crate::prompt::Button::cancel(),
+                            ],
+                            window,
+                            cx,
+                        );
+                    } else {
+                        run_win_service_action(cx, move || {
+                            if let Err(e) = rf_win::win_services::stop_target(target) {
+                                log::warn!("win_services stop {target:?}: {e}");
+                            }
+                        });
+                    }
+                }));
+            }
+            Some(false) if meta.can_start => {
+                actions = actions.child(button(SharedString::from(start_id), p, t!("Başlat"), move |_, cx| {
+                    run_win_service_action(cx, move || {
+                        if let Err(e) = rf_win::win_services::start_target(target) {
+                            log::warn!("win_services start {target:?}: {e}");
+                        }
+                    });
+                }));
+            }
+            _ => {}
+        }
+        rows = rows.child(sub(p, label, Some(desc), actions.into_any_element()));
+    }
+
+    let bundle_actions = h_flex()
+        .gap_2()
+        .items_center()
+        .child(button("svc-refresh", p, t!("Yenile"), |_, cx| {
+            let task = cx.background_executor().spawn(async move {
+                rf_win::win_services::refresh_all()
+            });
+            cx.spawn(async move |cx| {
+                let _ = task.await;
+                cx.update(|cx| cx.refresh_windows());
+            })
+            .detach();
+        }))
+        .child(button("svc-stop-bg", p, t!("Hizmetleri durdur"), |_, cx| {
+            run_win_service_action(cx, || {
+                for (name, res) in rf_win::win_services::stop_background_bundle() {
+                    if let Err(e) = res {
+                        log::warn!("win_services bundle stop {name}: {e}");
+                    }
+                }
+            });
+        }))
+        .child(button("svc-start-core", p, t!("Tümünü başlat"), |_, cx| {
+            run_win_service_action(cx, || {
+                if let Err(e) = rf_win::win_services::start_core_bundle() {
+                    log::warn!("win_services bundle start: {e}");
+                }
+            });
+        }));
+
+    shell(p)
+        .child(card_body(
+            p,
+            L::SlidersHorizontal,
+            t!("Windows bileşenleri ve hizmetleri").into(),
+            Some(t!("İsteğe bağlı olarak Explorer, Windows Search ve arka plan hizmetlerini zorla durdurun veya yeniden başlatın. Yalnızca ne yaptığınızı biliyorsanız kullanın.").into()),
+            Some(bundle_actions.into_any_element()),
+        ))
+        .child(div().h(px(1.)).bg(p.divider))
+        .child(rows)
+        .into_any_element()
+}
+
 fn advanced(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
     let start_on = rf_win::dialogs::starts_with_windows();
     let load = hybrid::load_snapshot();
@@ -6060,6 +6211,7 @@ fn advanced(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
             Some(&subsys_desc),
             div().text_xs().text_color(p.text_secondary).child(mode_badge).into_any_element(),
         ),
+        win_services_card(p, cx),
         card(
             p,
             L::Activity,

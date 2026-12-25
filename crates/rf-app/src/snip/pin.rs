@@ -115,6 +115,7 @@ pub struct PinnedSnipView {
     png: Arc<Vec<u8>>,
     focus: FocusHandle,
     closed: bool,
+    drag_task: Option<Task<()>>,
 }
 
 impl Drop for PinnedSnipView {
@@ -164,16 +165,52 @@ impl PinnedSnipView {
             png,
             focus,
             closed: false,
+            drag_task: None,
         }
     }
 
     fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.closed {
             self.closed = true;
+            self.drag_task = None;
             let _ = window.drop_image(self.image.clone());
             window.remove_window();
             cx.defer(super::pin_end);
         }
+    }
+
+    fn start_drag(&mut self, cx: &mut Context<Self>) {
+        let hwnd = self.hwnd;
+        if hwnd == 0 || self.closed {
+            return;
+        }
+        let Some((start_cur, start_win)) = rf_win::snip::place::cursor_and_window_pos(hwnd) else {
+            return;
+        };
+        // Track cursor deltas via SetWindowPos without entering a modal WM_NCLBUTTONDOWN loop or fighting GPUI capture.
+        self.drag_task = Some(cx.spawn(async move |this, cx| {
+            let mut last = start_cur;
+            loop {
+                cx.background_executor().timer(std::time::Duration::from_millis(8)).await;
+                if !rf_win::snip::place::left_button_down() {
+                    break;
+                }
+                let Some(cur) = rf_win::snip::place::cursor_pos() else {
+                    break;
+                };
+                if cur != last {
+                    last = cur;
+                    let (nx, ny) = rf_win::snip::place::dragged_origin(start_win, start_cur, cur);
+                    if !rf_win::snip::place::move_window_to(hwnd, nx, ny) {
+                        break;
+                    }
+                }
+                if this.update(cx, |me, _| me.closed).unwrap_or(true) {
+                    break;
+                }
+            }
+            let _ = this.update(cx, |me, _| me.drag_task = None);
+        }));
     }
 
     fn cycle_opacity(&mut self, cx: &mut Context<Self>) {
@@ -246,17 +283,8 @@ impl Render for PinnedSnipView {
             }))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, ev: &MouseDownEvent, window, cx| {
-                    if ev.click_count >= 2 {
-                        this.close(window, cx);
-                    } else if ev.click_count == 1 && this.hwnd != 0 {
-                        let hwnd = this.hwnd;
-                        // Defer modal WM_NCLBUTTONDOWN(HTCAPTION) out of GPUI's AppCell borrow to prevent WndProc re-entrancy panics.
-                        cx.spawn(async move |_, _| {
-                            rf_win::snip::place::drag_window(hwnd);
-                        })
-                        .detach();
-                    }
+                cx.listener(|this, _ev: &MouseDownEvent, _window, cx| {
+                    this.start_drag(cx);
                 }),
             )
             .child(img(self.image.clone()).size_full().object_fit(ObjectFit::Contain))

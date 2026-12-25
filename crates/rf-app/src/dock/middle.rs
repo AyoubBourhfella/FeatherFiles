@@ -1,4 +1,4 @@
-﻿//! The middle island, the dock itself: the apps pinned to the Windows taskbar in the taskbar's order, then the other running apps,
+//! The middle island, the dock itself: the apps pinned to the Windows taskbar in the taskbar's order, then the other running apps,
 //! a thin separator, the Recycle Bin and the Downloads folder. Icons are 44 px at rest. With the pointer over the dock they grow like
 //! the Mac's dock (`rf_win::dock::magnify`): by a smooth bell of the distance from the pointer to each icon's rest centre, up to 1.55
 //! times for the one under it (a setting: off / subtle 1.25 / full 1.55), standing on one baseline so they grow UP, over the glass's top
@@ -197,6 +197,8 @@ pub struct MiddleIsland {
     /// With the pinned apps that are not running in the left island (`Settings::dock_pins_left`): those apps, with their icon's key and
     /// sources. The home dock's island holds them and loads their pictures; the left island draws them (`left.rs`).
     left_pins: Vec<(rf_win::dock::DockApp, String, Vec<IconSource>)>,
+    /// Extra width reserved inside the middle dock glass for the inline media player (0 when off or no media).
+    media_extra: f32,
 }
 
 impl MiddleIsland {
@@ -283,6 +285,7 @@ impl MiddleIsland {
             wanting: Vec::new(),
             badges: Vec::new(),
             left_pins: Vec::new(),
+            media_extra: 0.0,
         };
         // (the app menu tells it when the dock's own pin list changed)
         super::own_pins::register(cx.entity().downgrade(), cx);
@@ -328,7 +331,19 @@ impl MiddleIsland {
         if super::thin::window_titles() {
             return plan::task_width_at_rest(&self.slots, &self.running_flags());
         }
-        plan::middle_width_at_rest(icon_count(&self.slots), self.slots.iter().filter(|s| **s == Slot::Separator).count())
+        plan::middle_width_at_rest(icon_count(&self.slots), self.slots.iter().filter(|s| **s == Slot::Separator).count()) + self.media_extra
+    }
+
+    /// Updates the extra width reserved inside the middle dock glass for the integrated media player.
+    pub fn set_media_extra(&mut self, extra: f32, cx: &mut Context<Self>) {
+        let changed = (extra - self.media_extra).abs() > 0.5;
+        self.media_extra = extra;
+        if changed {
+            let w = self.width();
+            self.reported = w;
+            super::host::set_width(self.mon, Kind::Middle, w, cx);
+        }
+        cx.notify();
     }
 
     /// Which slots hold a running app (the items and the slots go together, a separator for a separator).
@@ -1481,7 +1496,9 @@ impl Render for MiddleIsland {
         let (physical_w, physical_h) = (f32::from(size.width) / k, f32::from(size.height) / k);
         let (vw, vh) = if vertical { (physical_h, physical_w) } else { (physical_w, physical_h) };
         let real = vw - ml - mr;
-        let rest_width = if real > 0.0 { real.min(self.width()) } else { self.width() };
+        let media_extra = super::media_pill::extra_width_for(mon, vertical, titles, cx);
+        let total_rest = if real > 0.0 { real.min(self.width()) } else { self.width() };
+        let rest_width = (total_rest - media_extra).max(0.0);
         let rest = if titles { plan::task_rest_layout(&self.slots, &self.running_flags(), rest_width) } else { plan::rest_layout(&self.slots, rest_width) };
         let compact = !titles && cx.try_global::<Settings>().is_some_and(|s| s.dock_compact_when_thin);
         let entry_width = compact.then(|| (rest_width - rf_win::dock::thin::Squeeze::at(0.0).removed_width(&self.slots, &rest)) * host::env_on(mon, cx).unit());
@@ -1511,7 +1528,7 @@ impl Render for MiddleIsland {
         // with the names under the icons the icons stand a line higher (issue 137)
         let labels = !titles && cx.try_global::<crate::settings::Settings>().is_some_and(|s| s.dock_labels);
         let baseline = BASELINE + if labels { LABEL_H } else { 0.0 };
-        let pic = if titles {
+        let mut pic = if titles {
             // (the thin glass, as `thin::picture` lays it at the thin end, with the buttons where the layout put them)
             plan::DockPicture {
                 glass: [ml, inset.margins[1] + MIDDLE_HEIGHT - rf_win::dock::thin::THIN_HEIGHT, rest_width, rf_win::dock::thin::THIN_HEIGHT],
@@ -1523,6 +1540,10 @@ impl Render for MiddleIsland {
         } else {
             super::thin::picture(&frame, &self.slots, inset.margins, baseline, &sq)
         };
+        // Expand the single middle dock glass to enclose the integrated media player beside the icons.
+        if media_extra > 0.0 {
+            pic.glass[2] += media_extra;
+        }
         if self.rest_items != rest {
             self.min_told = None;
         }
@@ -1972,6 +1993,19 @@ impl Render for MiddleIsland {
             }
         }
         cells.extend(held_cell);
+        if media_extra > 0.0
+            && let Some(media_el) = super::media_pill::inline_element(
+                pic.glass[0] + pic.glass[2] - media_extra,
+                pic.glass[1],
+                px(glass_h),
+                k,
+                sq.icon,
+                pal,
+                cx,
+            )
+        {
+            cells.push(media_el);
+        }
 
         // The glass paints its own fill only while the engine's glass is not running. The window is bigger than the glass, so the fill is
         // the glass's rectangle in it (`pic.glass`), not the whole view; its colours are the tone's, as on main.

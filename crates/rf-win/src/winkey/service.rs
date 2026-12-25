@@ -56,7 +56,7 @@ pub const MIN_GAP_MS: u64 = 2_000;
 pub const MAX_REINSTALLS: usize = 5;
 pub const WINDOW_MS: u64 = 60_000;
 /// After giving up, the layer waits this long and then tries the hook again.
-pub const GIVE_UP_COOLDOWN_MS: u64 = 300_000;
+pub const GIVE_UP_COOLDOWN_MS: u64 = 30_000;
 
 /// What the interface does with a post. Called on the dispatcher thread; it must be quick and must not call back into the service.
 pub type Deliver = Arc<dyn Fn(Posted) + Send + Sync>;
@@ -373,11 +373,9 @@ impl<F: KeyFeed> KeyService<F> {
             Some(Why::ThreadEnded)
         } else if stalled {
             Some(Why::Stall)
-        } else if self.probe.front_out_of_reach() {
-            // A program of a higher integrity level is in front (an elevated game, an installer): Windows gives the hook none of its
-            // keys, so Alt or the Windows key held there disagrees with the layer while the hook is fine. Counted as a lost hook, a game
-            // where Alt is held now and then installed it again five times within a minute and the layer was off for five minutes,
-            // Alt+Tab with it (FiveM, Discord 2026-12-14).
+        } else if fullscreen || self.probe.front_out_of_reach() {
+            // A fullscreen app or higher-integrity program can swallow or hide Alt/Win events from the hook;
+            // never count that as a lost hook or reinstall the hook during gameplay.
             self.watchdog.clear();
             None
         } else if self.watchdog.step(shared.believed(), actual) {
@@ -903,7 +901,7 @@ mod tests {
         assert!(!r.svc.feed_mut().running(), "gave up: the hook is out");
         let gave_up_at = t;
         // inside the pause: still off, however many beats come
-        for dt in [250, 5_000, 120_000, GIVE_UP_COOLDOWN_MS - 1] {
+        for dt in [250, 5_000, GIVE_UP_COOLDOWN_MS / 2, GIVE_UP_COOLDOWN_MS - 1] {
             r.clock.set(gave_up_at + dt);
             assert_eq!(r.svc.heartbeat(false), Beat::GaveUp, "dt = {dt}");
             assert!(!r.svc.feed_mut().running());

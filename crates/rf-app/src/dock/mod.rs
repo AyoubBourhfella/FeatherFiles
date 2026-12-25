@@ -64,6 +64,8 @@ mod grow_view;
 mod host;
 // HyperIsland: the middle island grows upwards for short alerts (a setting, off by default)
 pub(crate) mod hyperisland;
+// Compact media player pill centered above the middle dock (a setting, off by default)
+pub(crate) mod media_pill;
 pub(crate) use host::dock_edge;
 mod hover_preview;
 mod island_menu;

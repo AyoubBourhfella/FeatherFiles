@@ -120,6 +120,7 @@ fn description(id: &str) -> Option<&'static str> {
         "hyperdownload" => Some(t!("İndirme yöneticisi: bir dosyayı birçok bağlantıyla birden indirir, duraklatılıp kaldığı yerden sürdürülür; torrent ve magnet bağlantılarını da indirir")),
         "hypertask" => Some(t!("Görev yöneticisi: çalışan işlemler, hizmetler ve işlemci, bellek, disk, ağ ve ekran kartı kullanımı")),
         "inalterm" => Some(t!("Terminal: bölünmüş paneller, dosya ağacı, HyperGlass ve Zed temaları")),
+        "rustynet" => Some(t!("Ağ araçları: DNS değiştirici, ping, hız testi, yerel ağ cihazları ve uygulama bazlı trafik kontrolü")),
         _ => None,
     }
 }
@@ -378,6 +379,7 @@ fn symbol(id: &str) -> L {
         "hyperdownload" => L::CloudDownload,
         "hypertask" => L::Activity,
         "inalterm" => L::SquareTerminal,
+        "rustynet" => L::Network,
         _ => L::Package,
     }
 }

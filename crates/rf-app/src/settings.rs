@@ -1750,6 +1750,8 @@ pub struct Settings {
     /// HyperIsland (notes/design/2026-12-13-hyperisland.md): the middle island grows upwards for a moment when the volume, the
     /// brightness, a headset, the charger, the keyboard language or a drive changes. Off by default (a new setting), its own switch.
     pub dock_hyperisland: bool,
+    /// Show a compact media player pill centered above the middle dock whenever a browser or app plays media (off by default).
+    pub dock_media_player: bool,
     /// A middle click on a window's card in the hover preview asks that window to close, as on Windows' taskbar (off).
     pub dock_preview_middle_close: bool,
     /// A right click on an app's icon in the dock opens the dock's own app menu (on). Off: it does nothing, as before.
@@ -2083,6 +2085,7 @@ impl Default for Settings {
             hg_saturation: HG_DEFAULT[3],
             hg_surface: HG_DEFAULT[4],
             hg_freeze_behind: false,
+            glass_allow_capture_exclusion: false,
             cursor_blur: false,
             cursor_blur_opacity: rf_win::cursor_blur::Params::default().opacity,
             cursor_blur_length: rf_win::cursor_blur::Params::default().length,
@@ -2283,6 +2286,7 @@ impl Default for Settings {
             dock_magnify: DockMagnify::Full,
             dock_hover_previews: true,
             dock_hyperisland: false,
+            dock_media_player: false,
             dock_preview_middle_close: false,
             dock_app_menu: true,
             dock_gap_menu: false,
@@ -3958,6 +3962,15 @@ mod dock_tests {
         let back = Settings::parse_lenient(&toml::to_string_pretty(&on).unwrap()).unwrap();
         assert!(back.dock_hyperisland, "on survives a save and a load");
         assert!(!Settings::parse_lenient("dock_hyperisland = 3\n").unwrap().dock_hyperisland, "a wrong value falls back to off");
+    }
+
+    #[test]
+    fn media_player_is_off_unless_turned_on() {
+        assert!(!Settings::default().dock_media_player);
+        let on = Settings { dock_media_player: true, ..Default::default() };
+        let back = Settings::parse_lenient(&toml::to_string_pretty(&on).unwrap()).unwrap();
+        assert!(back.dock_media_player, "on survives a save and a load");
+        assert!(!Settings::parse_lenient("dock_media_player = 3\n").unwrap().dock_media_player, "a wrong value falls back to off");
     }
 
     #[test]

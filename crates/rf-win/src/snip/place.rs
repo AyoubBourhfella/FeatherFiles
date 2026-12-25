@@ -30,9 +30,9 @@ use windows::Win32::Graphics::Dwm::{
     DwmGetWindowAttribute, DwmSetWindowAttribute,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallWindowProcW, DefWindowProcW, GCL_STYLE, GW_HWNDPREV, GWL_EXSTYLE, GWL_STYLE, GWLP_WNDPROC, GetClassLongPtrW, GetWindow, GetWindowLongPtrW, GetWindowRect, HTCAPTION, HTCLIENT,
+    CallWindowProcW, DefWindowProcW, GCL_STYLE, GW_HWNDPREV, GWL_EXSTYLE, GWL_STYLE, GWLP_WNDPROC, GetClassLongPtrW, GetWindow, GetWindowLongPtrW, GetWindowRect, HTCLIENT,
     HWND_TOPMOST, IsIconic, IsWindowVisible, LWA_ALPHA, SET_WINDOW_POS_FLAGS, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
-    SendMessageW, SetClassLongPtrW, SetCursor, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, WINDOWPOS, WM_MOUSEACTIVATE, WM_NCDESTROY, WM_NCLBUTTONDOWN, WM_SETCURSOR, WM_WINDOWPOSCHANGING, WNDPROC, WS_CLIPCHILDREN,
+    SetClassLongPtrW, SetCursor, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, WINDOWPOS, WM_MOUSEACTIVATE, WM_NCDESTROY, WM_SETCURSOR, WM_WINDOWPOSCHANGING, WNDPROC, WS_CLIPCHILDREN,
     WS_CLIPSIBLINGS, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
@@ -359,16 +359,47 @@ pub fn set_window_opacity(hwnd: isize, alpha: u8) -> bool {
     }
 }
 
-/// Begins an OS window move drag from anywhere in a frameless process-owned window.
-pub fn drag_window(hwnd: isize) {
-    use windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture;
+/// Computes the new window top-left origin from the initial window/cursor positions and current cursor position.
+pub fn dragged_origin(start_win: (i32, i32), start_cur: (i32, i32), cur: (i32, i32)) -> (i32, i32) {
+    (start_win.0 + (cur.0 - start_cur.0), start_win.1 + (cur.1 - start_cur.1))
+}
+
+/// Returns `(cursor_screen_xy, window_top_left_xy)` for a process-owned window.
+pub fn cursor_and_window_pos(hwnd: isize) -> Option<((i32, i32), (i32, i32))> {
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
     if !is_ours(hwnd) {
-        return;
+        return None;
     }
     unsafe {
-        let _ = ReleaseCapture();
-        let _ = SendMessageW(hwnd_of(hwnd), WM_NCLBUTTONDOWN, Some(WPARAM(HTCAPTION as usize)), Some(LPARAM(0)));
+        let mut pt = POINT::default();
+        let mut r = RECT::default();
+        GetCursorPos(&mut pt).ok()?;
+        GetWindowRect(hwnd_of(hwnd), &mut r).ok()?;
+        Some(((pt.x, pt.y), (r.left, r.top)))
     }
+}
+
+/// Returns the current cursor position in screen coordinates.
+pub fn cursor_pos() -> Option<(i32, i32)> {
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
+    let mut pt = POINT::default();
+    unsafe { GetCursorPos(&mut pt) }.ok().map(|()| (pt.x, pt.y))
+}
+
+/// Whether the primary (left) mouse button is currently held down.
+pub fn left_button_down() -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
+    unsafe { (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000) != 0 }
+}
+
+/// Moves a process-owned window to `(x, y)` without changing its size, z-order, or active state.
+pub fn move_window_to(hwnd: isize, x: i32, y: i32) -> bool {
+    if !is_ours(hwnd) {
+        return false;
+    }
+    unsafe { SetWindowPos(hwnd_of(hwnd), None, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE).is_ok() }
 }
 
 #[cfg(test)]
@@ -436,5 +467,11 @@ mod tests {
     fn foreign_cover_check_and_raise_handle_empty_and_zero() {
         assert!(!is_covered_by_foreign(0));
         raise_above_topmost(&[], None);
+    }
+
+    #[test]
+    fn dragged_origin_tracks_positive_and_negative_deltas() {
+        assert_eq!(dragged_origin((100, 200), (150, 250), (300, 180)), (250, 130));
+        assert_eq!(dragged_origin((100, 200), (100, 200), (-500, -100)), (-500, -100));
     }
 }

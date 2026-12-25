@@ -1135,7 +1135,7 @@ fn extract_zip(
                     && !e.to_string().contains("güvensiz")
                     && !e.to_string().contains("limit") =>
             {
-                log::warn!("archive: rarchive extract failed before writing ({e}); falling back to zip reader");
+                eprintln!("archive: rarchive extract failed before writing ({e}); falling back to zip reader");
             }
             Err(e) => return Err(e),
         }

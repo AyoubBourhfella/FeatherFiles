@@ -105,6 +105,7 @@ pub mod editors;
 pub mod jumplist;
 pub mod jumplists;
 pub mod wsearch;
+pub mod win_services;
 pub mod preview_host;
 pub mod props;
 pub mod propcols;

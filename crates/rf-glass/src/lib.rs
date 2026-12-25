@@ -1064,7 +1064,7 @@ fn engine_started() -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+mod capture_exclusion_tests {
     use super::*;
 
     #[test]

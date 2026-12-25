@@ -308,27 +308,36 @@ impl RightIsland {
                         })
                         .await;
                     let Ok(()) = this.update(cx, |me, cx| {
+                        let prev = me.sysmon_sample;
+                        let same = prev.cpu_pct.map(|v| v.round() as i32) == sample.cpu_pct.map(|v| v.round() as i32)
+                            && prev.ram_pct.map(|v| v.round() as i32) == sample.ram_pct.map(|v| v.round() as i32)
+                            && prev.gpu_pct.map(|v| v.round() as i32) == sample.gpu_pct.map(|v| v.round() as i32)
+                            && rf_win::dock::sysmon::format_speed(prev.down_bps) == rf_win::dock::sysmon::format_speed(sample.down_bps)
+                            && rf_win::dock::sysmon::format_speed(prev.up_bps) == rf_win::dock::sysmon::format_speed(sample.up_bps);
+                        let was_paused = me.sysmon_paused_last;
                         me.sysmon_sample = sample;
                         me.sysmon_paused_last = false;
-                        let w = me.wanted_width(cx);
-                        if (w - me.reported).abs() > 0.5 {
-                            me.reported = w;
-                            super::host::set_width(me.mon, Kind::Right, w, cx);
+                        if !same || was_paused {
+                            let w = me.wanted_width(cx);
+                            if (w - me.reported).abs() > 0.5 {
+                                me.reported = w;
+                                super::host::set_width(me.mon, Kind::Right, w, cx);
+                            }
+                            cx.notify();
                         }
-                        cx.notify();
                     }) else {
                         break;
                     };
                 }
                 let wait_ms = if paused {
-                    1500
+                    2000
                 } else if first {
                     first = false;
-                    450
+                    600
                 } else if low_res {
-                    2000
+                    4000
                 } else {
-                    1000
+                    2000
                 };
                 cx.background_executor().timer(Duration::from_millis(wait_ms)).await;
             }
