@@ -40,6 +40,9 @@
   - Enable **Show resource usage** and/or **Show internet speed** under **Settings → Dock → Right island** (both off by default).
   - Displays live **CPU %**, **RAM %**, auto-detected **GPU %** (via Windows PDH `\GPU Engine(*)\Utilization Percentage`), and live **Download / Upload throughput** (`↓` / `↑`).
   - Clicking the readout opens Windows Task Manager; **all telemetry sampling pauses cleanly and the readout hides whenever a fullscreen app or Game Mode is active** so zero background CPU/Win32 work runs while gaming.
+- **Top Launcher Bar (`Beta`):**
+  - Lightweight Nexus-style top-edge bar (**Settings → Dock & shell → Launcher Bar (Beta)**, off by default) for apps, `.lnk` shortcuts, Steam/game `.url` files, and folders with drag-and-drop reordering, optional reflections, magnification, auto-hide/smart-hide, and right-click management.
+  - Co-hosts inside the Dock process when the Dock is running (zero extra process overhead), and strips startup/caches/animations/swapchain margins in **Ultra Low / Performance** modes.
 
 ### Built-In Screenshot & Snipping Studio
 - **Reliable Capture Everywhere:** Works cleanly even when Task Manager or elevated UAC/admin windows are open.
@@ -52,7 +55,7 @@
 
 ### Themes, Privacy & Shell Fixes
 - **10 Curated Built-In Themes + Custom Theme Folders:** Switch presets instantly with visual color swatches in **Settings → Appearance → App theme** (`Catppuccin Mocha`, `Catppuccin Latte`, `Nord`, `Dracula`, `Tokyo Night`, `One Dark`, `Rosé Pine`, `Gruvbox Dark`, `Everforest`, `Midnight OLED`), or drop your own `theme.toml` + custom icon pack into `%APPDATA%\rustyfiles\themes\`.
-- **Privacy & Shell Reliability:** No unsolicited background add-on/theme manifest polling, no external speed-test sharing, hardened elevated helper validation, fixed `Win+E` Explorer takeover verbs, fixed `Win` / `Win+S` / `Alt+Tab` behavior over elevated windows, and built-in **Velopack** auto-updates from GitHub Releases.
+- **Privacy & Shell Reliability:** No unsolicited background add-on/theme manifest polling, no external speed-test sharing, hardened elevated helper validation, fixed `Win+E` Explorer takeover verbs, fixed `Win` / `Win+S` / `Alt+Tab` behavior over elevated windows, direct packaged-app file activation (e.g. Windows Photos) with DirectLook fallback when Explorer is replaced as the shell, and built-in **Velopack** auto-updates from GitHub Releases.
 
 ---
 

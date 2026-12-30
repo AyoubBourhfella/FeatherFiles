@@ -29,6 +29,7 @@ pub enum Page {
     Appearance,
     Dock,
     Desktop,
+    LauncherBar,
     Layout,
     Files,
     FileTypes,
@@ -44,11 +45,12 @@ pub enum Page {
     About,
 }
 
-const PAGES: [(Page, L, &str); 17] = [
+const PAGES: [(Page, L, &str); 18] = [
     (Page::General, L::Settings, "Genel"),
     (Page::Appearance, L::Palette, "Görünüm"),
     (Page::Dock, L::PanelBottom, "Dock"),
     (Page::Desktop, L::Monitor, "Masaüstü"),
+    (Page::LauncherBar, L::PanelTop, "Başlatıcı Çubuğu"),
     (Page::Layout, L::LayoutGrid, "Sayfa düzeni"),
     (Page::Files, L::Folder, "Dosyalar ve klasörler"),
     (Page::FileTypes, L::FileType, "Dosya türleri"),
@@ -79,6 +81,22 @@ fn page_title(page: Page, name: &str) -> String {
 /// The quiet pill next to an experimental page's name in the page list (the same for every such page).
 pub(crate) fn experimental_pill(p: &Palette) -> Div {
     div().flex_shrink_0().whitespace_nowrap().px(px(6.)).py(px(1.)).rounded_full().border_1().border_color(p.border).text_size(px(10.)).text_color(p.text_secondary).child(t!("Deneysel"))
+}
+
+/// Accent pill marking a feature or settings sub-page as Beta.
+pub(crate) fn beta_pill(p: &Palette) -> Div {
+    div()
+        .flex_shrink_0()
+        .whitespace_nowrap()
+        .px(px(6.))
+        .py(px(1.))
+        .rounded_full()
+        .border_1()
+        .border_color(p.accent)
+        .text_size(px(10.))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(p.accent)
+        .child(t!("Beta"))
 }
 
 /// Which page is shown and which expanders are open (kept while the app runs).
@@ -502,6 +520,10 @@ fn experimental_sub(sub: Sub) -> bool {
     old_page_of(sub).is_some_and(experimental)
 }
 
+fn beta_sub(sub: Sub) -> bool {
+    matches!(sub, Sub::LauncherBar)
+}
+
 fn build_page(page: Page, p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
     match page {
         Page::General => general(p, s, cx),
@@ -518,6 +540,7 @@ fn build_page(page: Page, p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyEle
             crate::dock_page::page(p, s, Some(size), Some(side), Some(opacity))
         }
         Page::Desktop => crate::desktop_page::page(p, s),
+        Page::LauncherBar => crate::launcher_bar_page::page(p, s, cx),
         Page::Layout => layout(p, s, cx),
         Page::Files => files(p, s, cx),
         Page::FileTypes => crate::open_rules_page::page(p, s),
@@ -551,6 +574,7 @@ pub fn page_from_arg(name: &str) -> Page {
         "general" => Page::General,
         "appearance" => Page::Appearance,
         "dock" => Page::Dock,
+        "launcherbar" | "launcher" => Page::LauncherBar,
         "filetypes" => Page::FileTypes,
         "hypersearch" => Page::Search,
         "advanced" => Page::Advanced,
@@ -1303,7 +1327,13 @@ pub fn render(p: &Palette, window: &mut Window, cx: &mut App, lens_owner: bool, 
                     path = Some(path_row(p, at.cat, cat_name));
                 }
                 let name = crate::i18n::t(info.shown_name());
-                let title = if experimental_sub(sub) { format!("{name} ({})", t!("deneysel")) } else { name.to_string() };
+                let title = if experimental_sub(sub) {
+                    format!("{name} ({})", t!("deneysel"))
+                } else if beta_sub(sub) {
+                    format!("{name} ({})", t!("Beta"))
+                } else {
+                    name.to_string()
+                };
                 let mut body = build_sub(sub, p, &s, cx);
                 body.extend(related_rows(p, sub));
                 (title, body)
@@ -1495,7 +1525,13 @@ fn path_row(p: &Palette, cat: Cat, cat_name: &str) -> AnyElement {
 fn sub_card(p: &Palette, i: usize, info: &'static nav::SubInfo) -> AnyElement {
     let sub = info.sub;
     let name = crate::i18n::t(info.shown_name());
-    let title = if experimental_sub(sub) { format!("{name} ({})", t!("deneysel")) } else { name.to_string() };
+    let title = if experimental_sub(sub) {
+        format!("{name} ({})", t!("deneysel"))
+    } else if beta_sub(sub) {
+        format!("{name} ({})", t!("Beta"))
+    } else {
+        name.to_string()
+    };
     shell(p)
         .id(("settings-sub", i))
         .cursor_pointer()

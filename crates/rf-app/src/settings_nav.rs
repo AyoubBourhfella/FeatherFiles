@@ -64,6 +64,7 @@ pub enum Sub {
     DockMiddle,
     DockRight,
     Desktop,
+    LauncherBar,
     Integration,
     LookWindow,
     LookContent,
@@ -124,7 +125,7 @@ const fn s(sub: Sub, cat: Cat, icon: L, name: &'static str, blurb: &'static str,
 }
 
 /// Every sub-page, in the order of its category's cards.
-pub static SUBS: [SubInfo; 47] = [
+pub static SUBS: [SubInfo; 48] = [
     s(Sub::GeneralLanguage, Cat::General, L::Languages, "Dil ve bölge", "Arayüzün dili, tarih ve boyut biçimi", true),
     s(Sub::GeneralStartup, Cat::General, L::Power, "Başlangıç", "Açılışta ne açılır, Windows ile başlatma, arka planda çalışma", true),
     s(Sub::GeneralOps, Cat::General, L::ListChecks, "İşlemler ve bildirimler", "Kopyalama ilerlemesi, bitince bildirim ve ses", true),
@@ -161,6 +162,7 @@ pub static SUBS: [SubInfo; 47] = [
     s(Sub::DockMiddle, Cat::Shell, L::LayoutGrid, "Dock: orta ada", "Uygulamalar, önizlemeler, simgeler", true),
     s(Sub::DockRight, Cat::Shell, L::PanelRight, "Dock: sağ ada", "Tepsi, saat, takvim, bildirimler", true),
     s(Sub::Desktop, Cat::Shell, L::Monitor, "Masaüstü", "rustyfiles masaüstü ve simgeleri", true),
+    s(Sub::LauncherBar, Cat::Shell, L::PanelTop, "Başlatıcı Çubuğu", "Üst kenarda hafif uygulama ve oyun başlatıcı", true),
     s(Sub::Integration, Cat::Shell, L::AppWindow, "Windows ile bütünleşme", "Varsayılan dosya yöneticisi, Windows kabuğu, Aç / Kaydet", true),
     s(Sub::LookWindow, Cat::Look, L::Eye, "Pencere", "DirectLook'u açma, penceresi ve davranışı", true),
     s(Sub::LookContent, Cat::Look, L::FileText, "İçerik", "Resim zemini, videolar, metin", true),
@@ -219,6 +221,7 @@ pub fn from_old(page: Page) -> Place {
         Page::Appearance => Sub::AppearanceTheme,
         Page::Dock => Sub::DockGeneral,
         Page::Desktop => Sub::Desktop,
+        Page::LauncherBar => Sub::LauncherBar,
         Page::Layout => Sub::FilesLayout,
         Page::Files => Sub::FilesView,
         Page::FileTypes => Sub::FileTypes,
@@ -249,6 +252,7 @@ pub fn place_from_arg(name: &str) -> Place {
         "general" => Place::cat(Cat::General),
         "appearance" => Place::cat(Cat::Appearance),
         "dock" => Place::sub(Sub::DockGeneral),
+        "launcherbar" | "launcher" => Place::sub(Sub::LauncherBar),
         "filetypes" => Place::sub(Sub::FileTypes),
         "hypersearch" => Place::sub(Sub::HyperSearch),
         "advanced" => Place::cat(Cat::Advanced),
@@ -316,6 +320,7 @@ pub fn arg_of(sub: Sub) -> &'static str {
         Sub::DockMiddle => "dockmiddle",
         Sub::DockRight => "dockright",
         Sub::Desktop => "desktop",
+        Sub::LauncherBar => "launcherbar",
         Sub::Integration => "integration",
         Sub::LookWindow => "window",
         Sub::LookContent => "content",

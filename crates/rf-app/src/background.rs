@@ -58,9 +58,14 @@ pub static DIRECTLOOK_PROCESS: AtomicBool = AtomicBool::new(false);
 /// hotkey, and does not start or stop the dock itself.
 pub static DOCK_PROCESS: AtomicBool = AtomicBool::new(false);
 
-/// A process that only helps the main rustyfiles (DirectLook, the dock) and must leave the machine-wide things to it.
+/// This process is the standalone top launcher bar (`rustyfiles --launcher-bar`).
+pub static LAUNCHER_BAR_PROCESS: AtomicBool = AtomicBool::new(false);
+
+/// A process that only helps the main rustyfiles (DirectLook, the dock, the launcher bar) and must leave the machine-wide things to it.
 pub fn side_process() -> bool {
-    DIRECTLOOK_PROCESS.load(Ordering::Relaxed) || DOCK_PROCESS.load(Ordering::Relaxed)
+    DIRECTLOOK_PROCESS.load(Ordering::Relaxed)
+        || DOCK_PROCESS.load(Ordering::Relaxed)
+        || LAUNCHER_BAR_PROCESS.load(Ordering::Relaxed)
 }
 
 /// Records whether this process owns the main single-instance lock and can activate main-process services.

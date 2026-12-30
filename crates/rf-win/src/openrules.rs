@@ -23,10 +23,21 @@ pub fn set_open_alone(on: bool) {
     OPEN_ALONE.store(on, Ordering::Relaxed);
 }
 
+/// Pure rule: only spawn the WinRT neighbouring-files helper when Explorer is the shell and the user
+/// hasn't asked to open packaged-app files alone. Without Explorer the helper fails and we go straight
+/// to `shell::open` → `activate::packaged_for_files`.
+fn should_use_neighbours_helper(open_alone: bool, explorer_shell: bool, packaged_neighbours: bool) -> bool {
+    !open_alone && explorer_shell && packaged_neighbours
+}
+
 /// Whether this file is one a packaged app walks the folder with, as the settings have it now (`neighbours`, issue 70). False for
-/// every other file, and for all of them when the settings ask for the file alone: those open through the shell.
+/// every other file, when the settings ask for the file alone, or when Explorer is not the shell: those open through `shell::open`.
 pub fn opens_with_its_folder(path: &Path) -> bool {
-    !OPEN_ALONE.load(Ordering::Relaxed) && crate::neighbours::opens_in_packaged_app(path)
+    should_use_neighbours_helper(
+        OPEN_ALONE.load(Ordering::Relaxed),
+        crate::shell_switch::explorer_is_shell(),
+        crate::neighbours::opens_in_packaged_app(path),
+    )
 }
 
 /// The user's lists, as the settings have them now.
@@ -114,8 +125,33 @@ pub fn together_or_alone(files: Vec<std::path::PathBuf>, own: impl Fn(&Path) -> 
 /// the UI thread.
 pub fn open_many(files: Vec<std::path::PathBuf>, sort: SortSpec) {
     let rules = rules();
+    let explorer_shell = crate::shell_switch::explorer_is_shell();
+    // Without Explorer, activate packaged-app files directly grouped by AUMID instead of going through
+    // Explorer's DelegateExecute via `ctxmenu::invoke_default`.
+    let mut packaged_groups: std::collections::BTreeMap<String, Vec<std::path::PathBuf>> = std::collections::BTreeMap::new();
+    let mut remaining = Vec::with_capacity(files.len());
+    for f in files {
+        let has_rule = default_for(&f, &rules, |p| p.is_dir()).is_some();
+        if !explorer_shell && !has_rule && f.is_file() {
+            if let Some(aumid) = crate::neighbours::packaged_aumid_for_file(&f) {
+                packaged_groups.entry(aumid).or_default().push(f);
+                continue;
+            }
+        }
+        remaining.push(f);
+    }
+    let mut retry_alone = Vec::new();
+    for (aumid, group) in packaged_groups {
+        match crate::activate::packaged_for_files(&aumid, &group) {
+            Ok(()) => group.iter().filter(|f| f.is_file()).for_each(|f| crate::shell::note_recent(f)),
+            Err(e) => {
+                log::warn!("open {} files via packaged app {aumid}: {e:#}; opening one by one", group.len());
+                retry_alone.extend(group);
+            }
+        }
+    }
     let own = |f: &Path| default_for(f, &rules, |p| p.is_dir()).is_some() || opens_with_its_folder(f);
-    let (together, alone) = together_or_alone(files, own);
+    let (together, alone) = together_or_alone(remaining, own);
     let together = if together.is_empty() {
         together
     } else {
@@ -140,7 +176,7 @@ pub fn open_many(files: Vec<std::path::PathBuf>, sort: SortSpec) {
         }
     };
     // Photos gets a separate folder query for each picture. Each needs the order of the list it came from (issue 2098).
-    open_each(alone.into_iter().chain(together), sort, |f, key, ascending| {
+    open_each(alone.into_iter().chain(together).chain(retry_alone), sort, |f, key, ascending| {
         match open_in_order(f, key, ascending) {
             Ok(_) if f.is_file() => crate::shell::note_recent(f),
             Ok(_) => {}
@@ -199,11 +235,19 @@ mod tests {
     #[test]
     fn with_the_setting_on_no_file_is_opened_with_its_folder() {
         use std::path::PathBuf;
+        assert!(should_use_neighbours_helper(false, true, true));
+        assert!(!should_use_neighbours_helper(true, true, true));
+        assert!(!should_use_neighbours_helper(false, false, true), "without Explorer, skip the WinRT helper");
+        assert!(!should_use_neighbours_helper(false, true, false));
         let picture = PathBuf::from(r"C:\a\b.jpg");
         set_open_alone(true);
         assert!(!opens_with_its_folder(&picture), "the setting asks for the file alone");
         set_open_alone(false);
-        assert_eq!(opens_with_its_folder(&picture), crate::neighbours::opens_in_packaged_app(&picture), "off, the folder comes back");
+        assert_eq!(
+            opens_with_its_folder(&picture),
+            crate::shell_switch::explorer_is_shell() && crate::neighbours::opens_in_packaged_app(&picture),
+            "off, follows Explorer shell and packaged association"
+        );
     }
 
     fn rule(exts: &[&str], programs: &[&str], double_click: bool) -> OpenRule {

@@ -18,6 +18,37 @@ use windows_collections::IIterable;
 
 use crate::wide::{from_wide, wide};
 
+/// Returns the `AppUserModelID` when Windows opens files of this extension in a packaged (`AppX…`) app.
+pub fn packaged_aumid_for_file(path: &Path) -> Option<String> {
+    let ext = path.extension()?;
+    let ext = wide(format!(".{}", ext.to_string_lossy()));
+    let mut buf = [0u16; 260];
+    let mut len = buf.len() as u32;
+    let ok = unsafe {
+        AssocQueryStringW(
+            ASSOCF_INIT_IGNOREUNKNOWN,
+            ASSOCSTR_PROGID,
+            PCWSTR(ext.as_ptr()),
+            w!("open"),
+            Some(PWSTR(buf.as_mut_ptr())),
+            &mut len,
+        )
+    };
+    if ok.is_err() {
+        return None;
+    }
+    let progid = from_wide(&buf);
+    if !is_packaged_progid(&progid) {
+        return None;
+    }
+    crate::bench::reg_string(
+        windows::Win32::System::Registry::HKEY_CLASSES_ROOT,
+        &format!("{progid}\\Application"),
+        "AppUserModelID",
+    )
+    .filter(|id| !id.trim().is_empty())
+}
+
 /// Whether the program Windows opens files of this kind with is one of Windows' own media apps (Photos, Media Player): a packaged
 /// app (its ProgID is an `AppX…` one) of a family in [`walks_its_neighbours`].
 ///
@@ -25,16 +56,7 @@ use crate::wide::{from_wide, wide};
 /// 0.9.4 opened it). Another packaged app may do anything with the launcher's activation, so it is started through the shell as
 /// before.
 pub fn opens_in_packaged_app(path: &Path) -> bool {
-    let Some(ext) = path.extension() else { return false };
-    let ext = wide(format!(".{}", ext.to_string_lossy()));
-    let mut buf = [0u16; 260];
-    let mut len = buf.len() as u32;
-    let ok = unsafe { AssocQueryStringW(ASSOCF_INIT_IGNOREUNKNOWN, ASSOCSTR_PROGID, PCWSTR(ext.as_ptr()), w!("open"), Some(PWSTR(buf.as_mut_ptr())), &mut len) };
-    let progid = from_wide(&buf);
-    ok.is_ok()
-        && is_packaged_progid(&progid)
-        && crate::bench::reg_string(windows::Win32::System::Registry::HKEY_CLASSES_ROOT, &format!("{progid}\\Application"), "AppUserModelID")
-            .is_some_and(|id| walks_its_neighbours(&id))
+    packaged_aumid_for_file(path).is_some_and(|id| walks_its_neighbours(&id))
 }
 
 /// The packaged apps that are told about a file's neighbours: Windows' Photos (and its older version), Media Player and Movies & TV,

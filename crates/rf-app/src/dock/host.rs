@@ -1462,6 +1462,7 @@ fn on_system_event(ev: SystemEvent, cx: &mut App) {
             }
             // the other monitors' docks: opened for a monitor that came, closed for one that went, placed again for one that changed
             let moved = sync_docks(cx);
+            crate::launcher_bar::on_system_layout_changed(cx);
             // the islands move; a panel that is open would be left where they were - the panel of a dock that moved, that is: a change of
             // another monitor does not move the island a panel on this monitor grew from
             let home_moved = host_mut(cx).is_none_or(|h| {
@@ -1482,6 +1483,7 @@ fn on_system_event(ev: SystemEvent, cx: &mut App) {
         SystemEvent::ThemeChanged => {
             let scale = cx.try_global::<Env>().map_or(1.0, |e| e.scale);
             publish_env(scale, cx);
+            crate::launcher_bar::on_system_theme_changed(cx);
         }
         SystemEvent::Fullscreen(on) => {
             if let Some(host) = host_mut(cx)
@@ -2279,11 +2281,17 @@ fn look_for_fullscreen(cx: &mut App) -> bool {
 
 fn sync_game_mode(cx: &mut App) {
     if !crate::settings::game_mode_auto() {
-        crate::settings::set_game_mode_active(false);
+        let was = crate::settings::set_game_mode_active(false);
+        if was {
+            crate::launcher_bar::on_resource_mode_changed(cx);
+        }
         return;
     }
     let fs = any_fullscreen(cx);
     let was = crate::settings::set_game_mode_active(fs);
+    if was != fs {
+        crate::launcher_bar::on_resource_mode_changed(cx);
+    }
     if fs && !was {
         crate::image_cache::trim_shared_caches();
         std::thread::spawn(rf_win::memory::trim_working_set);
@@ -2509,6 +2517,7 @@ fn apply_reloaded(fresh: Option<Settings>, stamp: Option<SystemTime>, cx: &mut A
     super::band_backdrop::on_settings(cx);
     super::hyperisland::on_settings(cx);
     super::media_pill::on_settings(cx);
+    crate::launcher_bar::on_dock_settings(cx);
 }
 
 /// Does the pieces of work a [`Redo`] lists, in the order `Redo::steps` gives them (so what the dock does while a slider is dragged,
@@ -2616,6 +2625,7 @@ pub fn shutdown(cx: &mut App) {
     super::thin::shutdown(cx);
     super::lang_hint::shutdown(cx);
     super::panel::shutdown(cx);
+    crate::launcher_bar::stop_embedded(cx);
     rf_win::dock::system::watch_all_monitors(false);
     host.secondary_watch = None;
     for dock in &mut host.docks {
@@ -2827,6 +2837,8 @@ pub fn run(messages: Option<UnboundedReceiver<String>>, cx: &mut App) {
     super::hyperisland::on_settings(cx);
     // Media player pill above middle dock (nothing runs while the setting is off)
     super::media_pill::on_settings(cx);
+    // Top Launcher Bar co-hosted in the Dock process (nothing runs while the setting is off)
+    crate::launcher_bar::on_dock_settings(cx);
     // the Recycle Bin's icon follows the bin (nothing runs while the bin is hidden)
     super::bin_feed::on_settings(cx);
     // the thin dock first so `ThinHost` is ready before `band_backdrop::start` reads its state (issue 1065)
@@ -2922,6 +2934,8 @@ pub fn run(messages: Option<UnboundedReceiver<String>>, cx: &mut App) {
                         break;
                     }
                     Command::Reload => cx.update(reload),
+                    Command::LauncherBarReloadItems => cx.update(crate::launcher_bar::reload_items),
+                    Command::LauncherBarPin(p) => cx.update(|cx| crate::launcher_bar::pin_path_async(p, cx)),
                     Command::ToggleNotifications => cx.update(|cx| super::panel::toggle_notifications_on(MonId::HOME, cx)),
                     Command::ToggleCalendar => cx.update(|cx| super::panel::toggle_calendar_on(MonId::HOME, cx)),
                     Command::Size(m) => cx.update(|cx| on_size_message(m, cx)),

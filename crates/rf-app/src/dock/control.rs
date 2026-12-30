@@ -24,7 +24,7 @@ use crate::settings::Settings;
 pub const APP: &str = "rustyfiles-dock";
 
 /// What a message on the dock's pipe asks for.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Command {
     Stop,
     /// Stop and start again (`rustyfiles --shell-restart`).
@@ -32,6 +32,10 @@ pub enum Command {
     Reload,
     /// The size slider moved or was let go.
     Size(rf_win::dock::size_live::Msg),
+    /// Reload `launcher-bar.json` for an embedded Launcher Bar hosted by the dock.
+    LauncherBarReloadItems,
+    /// Pin a path onto the embedded Launcher Bar hosted by the dock.
+    LauncherBarPin(String),
     /// A test run only (a dock started with `RUSTYFILES_TOASTS_FAKE`, whose notifications are made up): open or close the bell's
     /// panel. The bell itself follows the real pointer and buttons, so a script cannot press it.
     ToggleNotifications,
@@ -46,9 +50,19 @@ pub fn parse_command(line: &str) -> Command {
         "stop" => Command::Stop,
         "restart" => Command::Restart,
         "reload" => Command::Reload,
+        "lb-reload-items" => Command::LauncherBarReloadItems,
         "notifications" if rf_win::toasts::fake_from_env().is_some() => Command::ToggleNotifications,
         "calendar" if rf_win::toasts::fake_from_env().is_some() => Command::ToggleCalendar,
-        other => rf_win::dock::size_live::parse_message(other).map_or(Command::Nothing, Command::Size),
+        other => {
+            if let Some(p) = other.strip_prefix("lb-pin:") {
+                let p = p.trim();
+                if !p.is_empty() {
+                    return Command::LauncherBarPin(p.to_string());
+                }
+                return Command::Nothing;
+            }
+            rf_win::dock::size_live::parse_message(other).map_or(Command::Nothing, Command::Size)
+        }
     }
 }
 
@@ -91,6 +105,11 @@ fn may_send_size_in(side_process: bool, no_dock: bool, config_dir_override: bool
 /// Whether a dock process answers on its pipe right now.
 pub fn is_running() -> bool {
     rf_win::single_instance::send_to(APP, "ping")
+}
+
+/// True when a dock process is answering on its pipe or was just spawned and may still be starting.
+pub fn is_active() -> bool {
+    is_running() || may_still_be_starting(TOLD.lock().unwrap_or_else(|p| p.into_inner()).started, Instant::now())
 }
 
 /// Starts the process. It outlives this one (its own process group, no console).
@@ -223,6 +242,9 @@ pub struct Keys {
     pub resource_mode: (bool, bool, bool),
     /// Right island telemetry readouts (CPU/RAM, network speed).
     pub sysmon: (bool, bool),
+    /// Embedded Launcher Bar toggle and settings slice.
+    pub launcher_bar_enabled: bool,
+    pub launcher_bar: crate::launcher_bar::control::Keys,
 }
 
 impl Keys {
@@ -280,6 +302,8 @@ impl Keys {
             win_search: s.dock_win_search,
             resource_mode: (s.low_resource_mode, s.ultra_resource_mode, s.game_mode_auto),
             sysmon: (s.dock_show_resources, s.dock_show_net_speed),
+            launcher_bar_enabled: s.launcher_bar_enabled,
+            launcher_bar: crate::launcher_bar::control::Keys::of(s),
         }
     }
 }
@@ -502,6 +526,9 @@ mod tests {
         assert_eq!(parse_command("hello"), Command::Nothing);
         assert_eq!(parse_command(""), Command::Nothing);
         assert_eq!(parse_command("STOP now"), Command::Nothing);
+        assert_eq!(parse_command("lb-reload-items"), Command::LauncherBarReloadItems);
+        assert_eq!(parse_command("lb-pin:C:\\app.exe"), Command::LauncherBarPin(r"C:\app.exe".into()));
+        assert_eq!(parse_command("lb-pin:   "), Command::Nothing);
     }
 
     #[test]
@@ -531,7 +558,7 @@ mod tests {
     }
 
     fn keys(reserve: bool, city: &str) -> Keys {
-        Keys { reserve, position: crate::settings::DockPosition::Bottom, city: city.into(), weather_location: false, look: [52, 50, 67, 62], magnify: crate::settings::DockMagnify::Full, animations: crate::settings::AnimPref::System, own_start: true, own_control_centre: true, volume_mixer: false, own_calendar: true, own_notifications: true, status: Default::default(), side_tall: false, side_same: true, side_size: 100, tray_compact: false, tray_two_rows: false, show_desktop: false, clock_seconds: false, battery_level: false, labels: false, pins_left: false, apps_left: false, left_centre: None, seasonal: false, hover_previews: true, hyperisland: false, media_player: false, app_menu: true, gap_menu: false, thin_when_maximized: true, compact_when_thin: false, window_titles: false, maximized_backdrop: crate::settings::DockMaximizedBackdrop::Off, backdrop_always: false, start_recommended: true, start_grow: true, size: Default::default(), all_monitors: true, apps_where: crate::settings::DockAppsWhere::All, middle_shape: (false, false, false, String::new()), shell: [false; 5], corner_radius: 24, preview_size: 100, desktop_live_wallpaper: false, cursor_blur: (false, rf_win::cursor_blur::Params::default().opacity, rf_win::cursor_blur::Params::default().length, rf_win::cursor_blur::Params::default().min_speed, rf_win::cursor_blur::Params::default().hide, false), icon_shadow: false, keep_thin_on_hover: false, win_search: true, resource_mode: (false, false, true), sysmon: (false, false) }
+        Keys { reserve, position: crate::settings::DockPosition::Bottom, city: city.into(), weather_location: false, look: [52, 50, 67, 62], magnify: crate::settings::DockMagnify::Full, animations: crate::settings::AnimPref::System, own_start: true, own_control_centre: true, volume_mixer: false, own_calendar: true, own_notifications: true, status: Default::default(), side_tall: false, side_same: true, side_size: 100, tray_compact: false, tray_two_rows: false, show_desktop: false, clock_seconds: false, battery_level: false, labels: false, pins_left: false, apps_left: false, left_centre: None, seasonal: false, hover_previews: true, hyperisland: false, media_player: false, app_menu: true, gap_menu: false, thin_when_maximized: true, compact_when_thin: false, window_titles: false, maximized_backdrop: crate::settings::DockMaximizedBackdrop::Off, backdrop_always: false, start_recommended: true, start_grow: true, size: Default::default(), all_monitors: true, apps_where: crate::settings::DockAppsWhere::All, middle_shape: (false, false, false, String::new()), shell: [false; 5], corner_radius: 24, preview_size: 100, desktop_live_wallpaper: false, cursor_blur: (false, rf_win::cursor_blur::Params::default().opacity, rf_win::cursor_blur::Params::default().length, rf_win::cursor_blur::Params::default().min_speed, rf_win::cursor_blur::Params::default().hide, false), icon_shadow: false, keep_thin_on_hover: false, win_search: true, resource_mode: (false, false, true), sysmon: (false, false), launcher_bar_enabled: false, launcher_bar: crate::launcher_bar::control::Keys::of(&Settings::default()) }
     }
 
     #[test]

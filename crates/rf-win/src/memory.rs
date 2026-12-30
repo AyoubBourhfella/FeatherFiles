@@ -32,7 +32,12 @@ pub fn process_memory_info() -> Option<ProcessMemory> {
 /// again). For a helper that waits idle between jobs, such as DirectLook between previews: Task Manager showed it holding what the
 /// last preview used (issue 440).
 pub fn trim_working_set() {
+    use windows::Win32::System::Memory::{GetProcessHeap, HeapCompact};
     use windows::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
+    // Coalesce free blocks in the default process heap so empty segments can be returned to Windows.
+    if let Ok(heap) = unsafe { GetProcessHeap() } {
+        let _ = unsafe { HeapCompact(heap, Default::default()) };
+    }
     // (both sizes usize::MAX: "remove as many pages as possible", as documented)
     let _ = unsafe { SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX) };
 }

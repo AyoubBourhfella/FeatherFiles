@@ -29,6 +29,13 @@ pub const EXTENSIONS: &[&str] = &[
     "erf", "kdc", "mef", "mos", "mrw", "nef", "nrw", "orf", "pef", "raf", "raw", "rw2", "rwl", "sr2", "srf", "srw", "x3f",
 ];
 
+/// True when `path` has a recognized image extension handled by the built-in DirectLook viewer.
+pub fn is_image_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| EXTENSIONS.iter().any(|known| ext.eq_ignore_ascii_case(known)))
+}
+
 /// Tam görüntünün en uzun kenarı (GPU doku sınırının altında).
 const MAX_SIDE: u32 = 8192;
 const RAW_PREVIEW_SIDE: u32 = 2560;
@@ -790,5 +797,16 @@ mod tests {
         assert!(initial.is_some() && replacement.is_some());
         assert_ne!(initial, replacement);
         assert!(FileStamp::read(&path).is_none());
+    }
+
+    #[test]
+    fn is_image_path_matches_extensions_case_insensitively() {
+        use super::is_image_path;
+        use std::path::Path;
+        assert!(is_image_path(Path::new(r"C:\pics\photo.PNG")));
+        assert!(is_image_path(Path::new(r"C:\pics\shot.jpg")));
+        assert!(is_image_path(Path::new(r"C:\pics\pic.WebP")));
+        assert!(!is_image_path(Path::new(r"C:\docs\notes.txt")));
+        assert!(!is_image_path(Path::new(r"C:\docs\noext")));
     }
 }

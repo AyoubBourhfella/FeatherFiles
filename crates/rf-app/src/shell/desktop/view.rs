@@ -1175,7 +1175,11 @@ impl Render for DesktopView {
         let (sw, sh) = self.map.shown_size();
         let (show_ext, thumbs, radius) = {
             let settings = cx.global::<crate::settings::Settings>();
-            (settings.show_extensions, settings.show_thumbnails, f32::from(settings.desktop_corner_radius))
+            (
+                settings.show_extensions,
+                settings.show_thumbnails && !crate::settings::ultra_resource_mode(),
+                f32::from(settings.desktop_corner_radius),
+            )
         };
         let live_wallpaper = self.cover.is_some() && self.live_active;
         if live_wallpaper {

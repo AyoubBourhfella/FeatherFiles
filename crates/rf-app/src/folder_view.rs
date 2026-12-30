@@ -10987,7 +10987,16 @@ pub(crate) fn open_in_background_sorted(path: PathBuf, key: SortKey, ascending: 
             // (the user's own file, not a copy fetched to be shown: it is one of the recent files now)
             Ok(_) if own && path.is_file() => rf_win::shell::note_recent(&path),
             Ok(_) => {}
-            Err(e) => log::warn!("open {path:?}: {e}"),
+            Err(e) => {
+                log::warn!("open {path:?}: {e}");
+                if crate::look::viewers::image::is_image_path(&path) {
+                    log::info!("open {path:?}: falling back to DirectLook viewer");
+                    crate::look::ipc::send(
+                        crate::look::ipc::Msg::Show(path.clone(), crate::look::ShowOpts::default()),
+                        true,
+                    );
+                }
+            }
         }
     });
 }

@@ -329,6 +329,59 @@ impl DockPosition {
     }
 }
 
+/// Visual style of the standalone top Launcher Bar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum LauncherBarStyle {
+    /// Floating rounded frosted glass pill near the top edge.
+    #[default]
+    GlassPill,
+    /// Attached flush to the top edge with rounded bottom corners.
+    EdgeBar,
+    /// Frameless icons-only strip with no backdrop plate.
+    Minimal,
+}
+
+impl LauncherBarStyle {
+    pub fn to_win(self) -> rf_win::launcher_bar::BarStyle {
+        match self {
+            Self::GlassPill => rf_win::launcher_bar::BarStyle::GlassPill,
+            Self::EdgeBar => rf_win::launcher_bar::BarStyle::EdgeBar,
+            Self::Minimal => rf_win::launcher_bar::BarStyle::Minimal,
+        }
+    }
+}
+
+/// Auto-hide behavior of the standalone top Launcher Bar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum LauncherBarHideMode {
+    Off,
+    #[default]
+    AutoHide,
+    SmartHide,
+}
+
+impl LauncherBarHideMode {
+    pub fn to_win(self) -> rf_win::launcher_bar::HideMode {
+        match self {
+            Self::Off => rf_win::launcher_bar::HideMode::Off,
+            Self::AutoHide => rf_win::launcher_bar::HideMode::AutoHide,
+            Self::SmartHide => rf_win::launcher_bar::HideMode::SmartHide,
+        }
+    }
+}
+
+/// Which monitor(s) show the standalone top Launcher Bar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum LauncherBarMonitors {
+    #[default]
+    Primary,
+    All,
+    Specific,
+}
+
 /// Settings -> Dock: which dock shows which running app when there is a dock on every monitor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
@@ -1784,6 +1837,32 @@ pub struct Settings {
     /// With a dock on every monitor: whether every dock shows every running app, or an app only where its window is.
     pub dock_apps_where: DockAppsWhere,
 
+    // ---- Standalone top Launcher Bar (`launcher_bar/`: `rustyfiles --launcher-bar`, off by default).
+    /// Runs the lightweight top-edge launcher bar independently of the bottom Dock/taskbar replacement.
+    pub launcher_bar_enabled: bool,
+    pub launcher_bar_style: LauncherBarStyle,
+    pub launcher_bar_monitors: LauncherBarMonitors,
+    /// Display device name (e.g. `\\.\DISPLAY2`) when `launcher_bar_monitors == Specific`.
+    pub launcher_bar_monitor_name: String,
+    pub launcher_bar_autohide: LauncherBarHideMode,
+    /// Hide delay in tenths of a second (`0..=30`).
+    pub launcher_bar_autohide_delay: u8,
+    /// Top-edge hover reveal delay in tens of milliseconds (`0..=50`).
+    pub launcher_bar_reveal_delay: u8,
+    pub launcher_bar_hide_fullscreen: bool,
+    /// Icon rest size in logical px (`32..=64`).
+    pub launcher_bar_icon_size: u8,
+    pub launcher_bar_magnify: DockMagnify,
+    pub launcher_bar_reflection: bool,
+    pub launcher_bar_tooltips: bool,
+    pub launcher_bar_opaque: bool,
+    /// Optional opacity override (`0..=100`, `None` keeps shipped defaults).
+    pub launcher_bar_opacity: Option<u8>,
+    /// Corner radius in logical px (`0..=32`).
+    pub launcher_bar_corner_radius: u8,
+    pub launcher_bar_performance: bool,
+    pub launcher_bar_lock_icons: bool,
+
     // ---- The dock's parts (shell/: `rustyfiles --shell`, the dock's process). ONE switch starts them all: `dock_enabled` (Settings ->
     // Dock). These five are the parts' own values, kept in the file under their old names as TROUBLESHOOTING OVERRIDES that the page
     // shows no switch for: a part runs when `dock_enabled` is on AND its own value is not false (`dock/parts.rs` is the rule). Their
@@ -2300,6 +2379,23 @@ impl Default for Settings {
             dock_size: Default::default(),
             dock_all_monitors: true,
             dock_apps_where: DockAppsWhere::All,
+            launcher_bar_enabled: false,
+            launcher_bar_style: LauncherBarStyle::GlassPill,
+            launcher_bar_monitors: LauncherBarMonitors::Primary,
+            launcher_bar_monitor_name: String::new(),
+            launcher_bar_autohide: LauncherBarHideMode::AutoHide,
+            launcher_bar_autohide_delay: 8,
+            launcher_bar_reveal_delay: 10,
+            launcher_bar_hide_fullscreen: true,
+            launcher_bar_icon_size: 44,
+            launcher_bar_magnify: DockMagnify::Full,
+            launcher_bar_reflection: false,
+            launcher_bar_tooltips: true,
+            launcher_bar_opaque: false,
+            launcher_bar_opacity: None,
+            launcher_bar_corner_radius: 18,
+            launcher_bar_performance: false,
+            launcher_bar_lock_icons: false,
             // (the parts' own values: true, so the one switch `dock_enabled` brings them all; see `dock/parts.rs`)
             shell_desktop_cover: true,
             shell_win_key: true,
@@ -2952,6 +3048,30 @@ impl Settings {
         Self::parse_lenient(text)
     }
 
+    /// Minimal side effects needed by the standalone `--launcher-bar` process.
+    /// Avoids starting the file-name indexer, Explorer window hook, tray icon, cursor blur,
+    /// thumbnail disk cache, drive list, or open-rules globals.
+    pub(crate) fn apply_launcher_bar_effects(&self) {
+        crate::i18n::set(self.language);
+        rf_win::accent::set_override(rf_win::accent::parse_hex(&self.accent_color));
+        let low = self.low_resource_mode || self.ultra_resource_mode;
+        SOLID.store(self.backdrop == BackdropPref::Solid || low, Ordering::Relaxed);
+        LOW_RESOURCE.store(self.low_resource_mode, Ordering::Relaxed);
+        ULTRA_RESOURCE.store(self.ultra_resource_mode, Ordering::Relaxed);
+        GAME_MODE_AUTO.store(self.game_mode_auto, Ordering::Relaxed);
+        GAME_MODE_MANUAL.store(self.game_mode_manual, Ordering::Relaxed);
+        BATTERY_LOW_ENABLED.store(self.battery_low_resource, Ordering::Relaxed);
+        if !self.battery_low_resource {
+            BATTERY_LOW_ACTIVE.store(false, Ordering::Relaxed);
+        }
+        let still = self.launcher_bar_performance || low;
+        ANIM.store(if still { AnimPref::Off as u8 } else { self.animations as u8 }, Ordering::Relaxed);
+        HG_SURFACE.store(self.hg_surface.min(100), Ordering::Relaxed);
+        rf_win::glass::set_look(self.hyperglass_look());
+        rf_win::glass::set_freeze_when_behind(self.hg_freeze_behind || low);
+        rf_win::glass::set_allow_capture_exclusion(self.glass_allow_capture_exclusion);
+    }
+
     pub(crate) fn apply_side_effects(&self) {
         rf_win::dock::layout::set_radius(self.dock_corner_radius as f32);
         rf_win::dock::preview::set_size(self.dock_preview_size.max(1) as f32 / 100.0);
@@ -3210,6 +3330,7 @@ pub fn update(cx: &mut App, f: impl FnOnce(&mut Settings)) {
         }
         // after the save: the dock process reads the file when it is told to reload
         crate::dock::control::sync_process(&s);
+        crate::launcher_bar::control::sync_process(&s);
     });
     // (Ferry follows its settings: started, stopped, started anew, or shown to others differently)
     crate::ferry::apply(cx);
@@ -3250,6 +3371,7 @@ pub fn update_live(cx: &mut App, f: impl FnOnce(&mut Settings)) {
                     snapshot.save();
                     // the running dock takes the look from the file: tell it, or it hears of a slider only at its next look at the file
                     crate::dock::control::sync_process(&snapshot);
+                    crate::launcher_bar::control::sync_process(&snapshot);
                 });
             });
         }
@@ -3930,6 +4052,47 @@ mod dock_tests {
         let old = Settings::parse_lenient("theme = \"dark\"\n").unwrap();
         assert!(!old.dock_enabled && old.dock_reserve && old.dock_weather_city.is_empty());
         assert!(!old.dock_window_titles);
+    }
+
+    #[test]
+    fn launcher_bar_defaults_off_and_round_trips_toml() {
+        let def = Settings::default();
+        assert!(!def.launcher_bar_enabled);
+        assert_eq!(def.launcher_bar_style, super::LauncherBarStyle::GlassPill);
+        assert_eq!(def.launcher_bar_monitors, super::LauncherBarMonitors::Primary);
+        assert_eq!(def.launcher_bar_autohide, super::LauncherBarHideMode::AutoHide);
+        assert_eq!(def.launcher_bar_icon_size, 44);
+        assert!(def.launcher_bar_hide_fullscreen);
+        assert!(def.launcher_bar_tooltips);
+        assert!(!def.launcher_bar_reflection);
+        assert!(!def.launcher_bar_opaque);
+        assert_eq!(def.launcher_bar_opacity, None);
+
+        let custom = Settings {
+            launcher_bar_enabled: true,
+            launcher_bar_style: super::LauncherBarStyle::EdgeBar,
+            launcher_bar_monitors: super::LauncherBarMonitors::Specific,
+            launcher_bar_monitor_name: r"\\.\DISPLAY2".into(),
+            launcher_bar_autohide: super::LauncherBarHideMode::SmartHide,
+            launcher_bar_icon_size: 52,
+            launcher_bar_reflection: true,
+            launcher_bar_opacity: Some(60),
+            launcher_bar_corner_radius: 12,
+            launcher_bar_lock_icons: true,
+            ..Default::default()
+        };
+        let toml_text = toml::to_string_pretty(&custom).unwrap();
+        let back = Settings::parse_lenient(&toml_text).unwrap();
+        assert!(back.launcher_bar_enabled);
+        assert_eq!(back.launcher_bar_style, super::LauncherBarStyle::EdgeBar);
+        assert_eq!(back.launcher_bar_monitors, super::LauncherBarMonitors::Specific);
+        assert_eq!(back.launcher_bar_monitor_name, r"\\.\DISPLAY2");
+        assert_eq!(back.launcher_bar_autohide, super::LauncherBarHideMode::SmartHide);
+        assert_eq!(back.launcher_bar_icon_size, 52);
+        assert!(back.launcher_bar_reflection);
+        assert_eq!(back.launcher_bar_opacity, Some(60));
+        assert_eq!(back.launcher_bar_corner_radius, 12);
+        assert!(back.launcher_bar_lock_icons);
     }
 
     #[test]

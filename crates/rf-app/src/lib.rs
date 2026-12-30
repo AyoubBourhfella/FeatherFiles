@@ -43,6 +43,8 @@ mod disk_usage;
 pub mod dock;
 mod desktop_page;
 mod dock_page;
+pub mod launcher_bar;
+mod launcher_bar_page;
 mod fluent_menu;
 mod flyout;
 mod folder_diff;
@@ -519,6 +521,7 @@ pub(crate) fn activate_main_services(cx: &mut App) {
         state_api::apply(s.state_api, cx);
     }
     dock::control::start_if_wanted(&s);
+    launcher_bar::control::start_if_wanted(&s);
     // Win+E for the default file manager while no dock takes it (issue 44: Windows' newer Win+E skips the registry)
     shell::keylayer::watch_main(cx);
     // the folder organizer's watchers (only if a rule runs by itself); not in helper processes
@@ -734,6 +737,7 @@ pub(crate) fn restart(cx: &mut App) {
     std::thread::spawn(move || {
         rf_win::single_instance::send_to(&look::ipc::app_name(), &look::ipc::Msg::Quit.encode());
         dock::control::stop_for_update();
+        launcher_bar::control::stop_for_update();
         // (no folder: the new process opens the last session; its working directory is never the installation folder)
         let dir = std::env::temp_dir();
         if let Err(e) = std::process::Command::new(&me).env(AFTER_EXIT_ENV, &pid).current_dir(dir).spawn() {
@@ -964,7 +968,9 @@ pub fn main() {
     // Not for a test copy that runs beside the real app.
     if std::env::args().nth(1).as_deref() == Some(background::START_ARG) && std::env::var_os("RUSTYFILES_MULTI_INSTANCE").is_none() {
         let age = rf_win::process_age_ms();
-        let started = dock::control::start_early(&settings::Settings::load());
+        let early_settings = settings::Settings::load();
+        let started = dock::control::start_early(&early_settings);
+        launcher_bar::control::start_if_wanted(&early_settings);
         let after_explorer = rf_win::explorer_age_ms().map(|e| e.saturating_sub(rf_win::process_age_ms()));
         log::info!(
             target: "rustyfiles::start",
@@ -1007,14 +1013,19 @@ pub fn main() {
     // `--dock`: the dock (see dock/), a process of its own that lives beside the main rustyfiles. `--shell` is the same process under
     // its new name, the shell host (see shell/): the one with the desktop cover, the shell mode and the probe.
     let dock = shell::is_host_arg(std::env::args().nth(1).as_deref());
+    // `--launcher-bar`: standalone lightweight top-edge launcher bar (independent of the bottom Dock)
+    let launcher_bar = std::env::args().nth(1).as_deref() == Some(launcher_bar::ARG);
     // `--snip`: our own screen snip and nothing else (see snip/): no window of the app, no forwarding to a running copy
     let snip_only = snip::is_arg(std::env::args().nth(1).as_deref());
     // `--no-window`: the main app with no window, started by the dock so that its search has the file index (see search_pipe)
     let no_window = std::env::args().nth(1).as_deref() == Some(search_pipe::START_ARG);
     // the start at sign-in: no window (see background::START_ARG)
     let background_start = std::env::args().nth(1).as_deref() == Some(background::START_ARG);
-    if bar_preview || dock {
+    if bar_preview || dock || launcher_bar {
         quick_search::disable_hotkey();
+    }
+    if launcher_bar {
+        background::LAUNCHER_BAR_PROCESS.store(true, std::sync::atomic::Ordering::Relaxed);
     }
     if dock {
         // before the settings are loaded: the dock owns no tray icon, no name index and no hotkey
@@ -1023,7 +1034,7 @@ pub fn main() {
         shell::note_host_start(&std::env::args().skip(1).collect::<Vec<_>>());
     }
     let arg = std::env::args().nth(1).map(|a| a.trim().trim_matches('"').to_string()).filter(|a| !a.is_empty());
-    let arg = arg.filter(|_| !open_look_settings && pick.is_none() && !bar_preview && !quick_search && !dock && !no_window && !background_start && !snip_only);
+    let arg = arg.filter(|_| !open_look_settings && pick.is_none() && !bar_preview && !quick_search && !dock && !launcher_bar && !no_window && !background_start && !snip_only);
     // jump list task "New window"
     let new_window = arg.as_deref() == Some(rf_win::jumplist::NEW_WINDOW_ARG);
     // `--downloads`: HyperDownload's window (a running rustyfiles opens it; a first start opens it beside its own window)
@@ -1240,7 +1251,7 @@ pub fn main() {
         _ => String::new(),
     };
     // RUSTYFILES_MULTI_INSTANCE=1 skips forwarding (automated tests run several copies).
-    let multi = std::env::var_os("RUSTYFILES_MULTI_INSTANCE").is_some() || bar_preview || dock || snip_only;
+    let multi = std::env::var_os("RUSTYFILES_MULTI_INSTANCE").is_some() || bar_preview || dock || launcher_bar || snip_only;
     // the dock is a single instance of its own group: a second `--dock` greets the first and ends; the guard lives to the end
     let dock_instance = if dock {
         match dock::acquire() {
@@ -1255,6 +1266,18 @@ pub fn main() {
         None
     };
     let (_dock_guard, mut dock_messages) = match dock_instance {
+        Some((guard, rx)) => (Some(guard), Some(rx)),
+        None => (None, None),
+    };
+    let launcher_bar_instance = if launcher_bar {
+        match launcher_bar::acquire() {
+            Some(held) => Some(held),
+            None => return,
+        }
+    } else {
+        None
+    };
+    let (_launcher_bar_guard, mut launcher_bar_messages) = match launcher_bar_instance {
         Some((guard, rx)) => (Some(guard), Some(rx)),
         None => (None, None),
     };
@@ -1299,11 +1322,11 @@ pub fn main() {
             rf_win::single_instance::Role::Primary(guard) => Some(guard),
         }
     };
-    let promotable_primary = _instance.is_some() && !multi && !bar_preview && !dock && !snip_only;
-    let primary_instance = _instance.is_some() && pick.is_none() && !quick_search && !bar_preview && !dock;
+    let promotable_primary = _instance.is_some() && !multi && !bar_preview && !dock && !launcher_bar && !snip_only;
+    let primary_instance = _instance.is_some() && pick.is_none() && !quick_search && !bar_preview && !dock && !launcher_bar;
     // the pointer motion blur's helper belongs to this process while the Dock is off (see cursor_blur); before the settings load,
     // which starts it. (A test copy beside the real app counts too, so the effect can be tried there.)
-    cursor_blur::MAIN_OWNER.store((primary_instance || multi) && pick.is_none() && !quick_search && !bar_preview && !dock && !snip_only, std::sync::atomic::Ordering::Relaxed);
+    cursor_blur::MAIN_OWNER.store((primary_instance || multi) && pick.is_none() && !quick_search && !bar_preview && !dock && !launcher_bar && !snip_only, std::sync::atomic::Ordering::Relaxed);
     let (ipc_tx, ipc_rx) = futures::channel::mpsc::unbounded::<String>();
     // second launches: each comes with the acknowledgement it waits for (the other senders of ipc_tx need none)
     let (launch_tx, launch_rx) = futures::channel::mpsc::unbounded::<(String, rf_win::handover::Ack)>();
@@ -1339,16 +1362,34 @@ pub fn main() {
     // (issue 590: files another program makes in %TEMP% for a drag and takes away after it are kept at the drop)
     gpui_windows::dnd_hint::set_drop_keeper(rf_win::vfiles::keep_dropped);
     // (the first window on the CPU renderer or on the card: what this machine was like the last time, see `fast_start`)
-    fast_start::before_app(!dock && !bar_preview && pick.is_none() && !quick_search && !snip_only && !no_window && !open_look_settings);
+    fast_start::before_app(!dock && !launcher_bar && !bar_preview && pick.is_none() && !quick_search && !snip_only && !no_window && !open_look_settings);
     start_mark("before the app");
     gpui_kit::application().with_assets(gpui_kit::assets::AllAssets).run(move |cx| {
         // (the shell's launches go off this thread: see rf_win::shell::off_ui)
         rf_win::shell::mark_ui_thread();
         start_mark("app running");
         gpui_kit::init(cx);
+        // Fast, lightweight startup path for the standalone top Launcher Bar: skip all file-manager
+        // globals (tags, icon pack prewarm, keymaps, status center, folder size cache, fastcopy journal).
+        if launcher_bar {
+            rf_win::ui_watch::start("launcher-bar");
+            let s = match settings::Settings::load_followed() {
+                Some((s, file)) => {
+                    settings::Settings::follow_file(file);
+                    s
+                }
+                None => settings::Settings::default(),
+            };
+            s.apply_launcher_bar_effects();
+            cx.set_global(s);
+            settings::apply_component_theme(cx);
+            launcher_bar::run(launcher_bar_messages.take(), cx);
+            cx.set_quit_mode(gpui_kit::QuitMode::Explicit);
+            return;
+        }
         ui_stall::start(cx);
         // (always on and cheap: a line in the log when the window stops answering for a second or more, issue 748)
-        rf_win::ui_watch::start(if dock { "dock" } else { "file manager" });
+        rf_win::ui_watch::start(if dock { "dock" } else if launcher_bar { "launcher-bar" } else { "file manager" });
         cx.set_global({
             let mut s = settings::Settings::load();
             // (the shell's own dock runs with the Dock's switch on: issue 1085)
@@ -1359,7 +1400,7 @@ pub fn main() {
         });
         start_mark("settings loaded");
         // (an update may have written the shortcuts again: the chosen icon goes back on them)
-        if !dock {
+        if !dock && !launcher_bar {
             app_icon::reapply(cx.global::<settings::Settings>().app_icon.clone());
         }
         rf_core::sort::set_turkish_collation(rf_win::encoding::user_locale_is_turkish());
@@ -1374,7 +1415,9 @@ pub fn main() {
         settings::prewarm_icon_pack(cx);
         cx.set_global(tags::load());
         // (the file manager alone tidies the tags: the dock process has its own copy of them, and one writer is enough)
-        if !background::DOCK_PROCESS.load(std::sync::atomic::Ordering::Relaxed) {
+        if !background::DOCK_PROCESS.load(std::sync::atomic::Ordering::Relaxed)
+            && !background::LAUNCHER_BAR_PROCESS.load(std::sync::atomic::Ordering::Relaxed)
+        {
             tags::prune_gone(cx);
         }
         let ops = cx.new(status_center::Ops::new);
@@ -1417,6 +1460,8 @@ pub fn main() {
             None if bar_preview => taskbar_preview::open(cx),
             // the dock: three islands, no main window
             None if dock => dock::run(dock_messages.take(), cx),
+            // standalone lightweight top launcher bar
+            None if launcher_bar => launcher_bar::run(launcher_bar_messages.take(), cx),
             // the screen snip alone: it ends by itself when it is over
             None if snip_only => snip::run_standalone(cx),
             // started for the quick search only: no main window (it quits when that closes,
@@ -1445,9 +1490,9 @@ pub fn main() {
             cx.set_quit_mode(gpui_kit::QuitMode::Explicit);
             return;
         }
-        if dock {
+        if dock || launcher_bar {
             // a side process: no updates, no DirectLook, no tray, no drive-eject handler, and no "last window closed" saving of
-            // the settings (it only ever reads them); it ends when the dock module quits it
+            // the settings (it only ever reads them); it ends when the module quits it
             cx.set_quit_mode(gpui_kit::QuitMode::Explicit);
             return;
         }

@@ -154,6 +154,19 @@ pub fn open(path: &Path) -> anyhow::Result<()> {
         }
         anyhow::bail!("Windows' Run dialog could not be opened");
     }
+    // Without Explorer as the shell, `ShellExecuteEx` on AppX-associated files (e.g. Photos for
+    // `.png`/`.jpg`) relies on Explorer's `DelegateExecute` server and can fail or stay suspended.
+    // Activate the packaged app directly with PLM resume and in-process fallback first.
+    let mut tried_packaged = false;
+    if !crate::shell_switch::explorer_is_shell() && path.is_file() {
+        if let Some(aumid) = crate::neighbours::packaged_aumid_for_file(path) {
+            tried_packaged = true;
+            match crate::activate::packaged_for_files(&aumid, &[path.to_path_buf()]) {
+                Ok(()) => return Ok(()),
+                Err(e) => log::warn!("open {} via packaged app {aumid} failed: {e:#}; trying shell", path.display()),
+            }
+        }
+    }
     if no_app_opens(path) {
         if UI_THREAD.with(|c| c.get()) {
             // (the chooser is modal: never on the interface's thread)
@@ -172,6 +185,13 @@ pub fn open(path: &Path) -> anyhow::Result<()> {
         // application" and File Explorer shows the chooser, so does rustyfiles now (issue 1520: `.inp` still pointed at a removed
         // MobaRTE.exe, and a double click did nothing at all).
         Err(e) if app_missing(&e) => {
+            if !tried_packaged && path.is_file() {
+                if let Some(aumid) = crate::neighbours::packaged_aumid_for_file(path) {
+                    if crate::activate::packaged_for_files(&aumid, &[path.to_path_buf()]).is_ok() {
+                        return Ok(());
+                    }
+                }
+            }
             log::info!("open {}: its program is gone ({e:#}); showing Open with", path.display());
             if UI_THREAD.with(|c| c.get()) {
                 let p = path.to_path_buf();
@@ -183,6 +203,17 @@ pub fn open(path: &Path) -> anyhow::Result<()> {
                 return Ok(());
             }
             open_with(path)
+        }
+        Err(e) => {
+            if !tried_packaged && path.is_file() {
+                if let Some(aumid) = crate::neighbours::packaged_aumid_for_file(path) {
+                    match crate::activate::packaged_for_files(&aumid, &[path.to_path_buf()]) {
+                        Ok(()) => return Ok(()),
+                        Err(e2) => log::warn!("open {} fallback via packaged app {aumid} failed: {e2:#}", path.display()),
+                    }
+                }
+            }
+            Err(e)
         }
         r => r,
     }

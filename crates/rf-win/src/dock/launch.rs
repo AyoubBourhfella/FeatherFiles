@@ -69,42 +69,14 @@ fn quote_all(files: &[std::path::PathBuf]) -> String {
         .join(" ")
 }
 
-/// A packaged app's "open" for files. On a thread of its own and not waited for: the activation manager can start the app and not
-/// return (see `crate::activate`); what it answers is logged.
+/// A packaged app's "open" for files via the shared activation helper (PLM resume + in-process fallback).
 fn open_packaged(aumid: &str, files: &[std::path::PathBuf]) -> anyhow::Result<()> {
     let (aumid, files) = (aumid.to_string(), files.to_vec());
     std::thread::Builder::new().name("dock-open-files".into()).spawn(move || {
-        if let Err(e) = activate_for_files(&aumid, &files) {
+        if let Err(e) = crate::activate::packaged_for_files(&aumid, &files) {
             log::warn!("dock: {aumid} did not take the dropped files: {e:#}");
         }
     })?;
-    Ok(())
-}
-
-fn activate_for_files(aumid: &str, files: &[std::path::PathBuf]) -> anyhow::Result<()> {
-    use windows::Win32::System::Com::{CLSCTX_LOCAL_SERVER, CoCreateInstance};
-    use windows::Win32::UI::Shell::{
-        ApplicationActivationManager, IApplicationActivationManager, ILCreateFromPathW, ILFree, SHCreateShellItemArrayFromIDLists,
-    };
-    use windows::core::{PCWSTR, w};
-    crate::shell::ensure_com();
-    let pidls: Vec<_> = files
-        .iter()
-        .map(|f| {
-            let w = crate::wide::wide(f.as_os_str());
-            unsafe { ILCreateFromPathW(PCWSTR(w.as_ptr())) }
-        })
-        .filter(|p| !p.is_null())
-        .collect();
-    let list: Vec<_> = pidls.iter().map(|&p| p as *const _).collect();
-    let array = unsafe { SHCreateShellItemArrayFromIDLists(&list) };
-    for p in pidls {
-        unsafe { ILFree(Some(p)) };
-    }
-    let array = array?;
-    let manager: IApplicationActivationManager = unsafe { CoCreateInstance(&ApplicationActivationManager, None, CLSCTX_LOCAL_SERVER)? };
-    let id = crate::wide::wide(aumid);
-    unsafe { manager.ActivateForFile(PCWSTR(id.as_ptr()), &array, w!("open"))? };
     Ok(())
 }
 

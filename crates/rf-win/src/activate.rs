@@ -158,6 +158,64 @@ pub fn packaged_with(aumid: &str, args: &str, late: Late) -> anyhow::Result<()> 
     activation_outcome(answer).map_err(|e| anyhow::anyhow!(e))
 }
 
+/// Opens `files` in the packaged app `aumid` via `IApplicationActivationManager::ActivateForFile`,
+/// retrying in-process when the local COM server is unavailable (no Explorer shell), and resuming
+/// suspended packages via PLM.
+pub fn packaged_for_files(aumid: &str, files: &[std::path::PathBuf]) -> anyhow::Result<()> {
+    anyhow::ensure!(!files.is_empty(), "no files");
+    if let Some(family) = crate::plm::family_of_aumid(aumid) {
+        crate::plm::after_launch(family);
+    }
+    let (id_text, files_owned) = (aumid.to_string(), files.to_vec());
+    let id_for_late = id_text.clone();
+    let answer = answered_in_time(
+        ACTIVATION_WAIT,
+        move || run_contexts(|ctx| try_for_files(ctx, &id_text, &files_owned)),
+        move |e| log::warn!("activate: {id_for_late} did not open files in time: {e}"),
+    )?;
+    if answer.is_none() {
+        log::info!("activate: {aumid} has not answered ActivateForFile in {ACTIVATION_WAIT:?}; taken as started");
+    }
+    activation_outcome(answer).map_err(|e| anyhow::anyhow!(e))
+}
+
+fn try_for_files(ctx: Ctx, aumid: &str, files: &[std::path::PathBuf]) -> Result<(), Fail> {
+    use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CLSCTX_LOCAL_SERVER, CoCreateInstance};
+    use windows::Win32::UI::Shell::{
+        ApplicationActivationManager, IApplicationActivationManager, ILCreateFromPathW, ILFree,
+        SHCreateShellItemArrayFromIDLists,
+    };
+    use windows::core::w;
+    ensure_com();
+    let pidls: Vec<_> = files
+        .iter()
+        .map(|f| {
+            let w = wide(f.as_os_str());
+            unsafe { ILCreateFromPathW(PCWSTR(w.as_ptr())) }
+        })
+        .filter(|p| !p.is_null())
+        .collect();
+    if pidls.is_empty() {
+        return Err(Fail::Create("could not resolve file shell items".into()));
+    }
+    let list: Vec<_> = pidls.iter().map(|&p| p as *const _).collect();
+    let array = unsafe { SHCreateShellItemArrayFromIDLists(&list) };
+    for p in pidls {
+        unsafe { ILFree(Some(p)) };
+    }
+    let array = array.map_err(|e| Fail::Create(e.to_string()))?;
+    let clsctx = match ctx {
+        Ctx::LocalServer => CLSCTX_LOCAL_SERVER,
+        Ctx::InProcess => CLSCTX_INPROC_SERVER,
+    };
+    let manager = unsafe { CoCreateInstance::<_, IApplicationActivationManager>(&ApplicationActivationManager, None, clsctx) }
+        .map_err(|e| Fail::Create(e.to_string()))?;
+    let id = wide(aumid);
+    unsafe { manager.ActivateForFile(PCWSTR(id.as_ptr()), &array, w!("open")) }
+        .map(|_| ())
+        .map_err(|e| Fail::Activate { code: e.code().0, text: e.to_string() })
+}
+
 /// One try: the manager made the given way, then the activation.
 fn try_once(ctx: Ctx, aumid: &str, args: &str) -> Result<(), Fail> {
     use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CLSCTX_LOCAL_SERVER, CoCreateInstance};
@@ -309,5 +367,14 @@ mod tests {
         for code in [0x8007_0490_u32, 0x8007_0057, 0x8007_0005, 0x8007_0002] {
             assert!(!server_trouble(code as i32), "{code:#x}");
         }
+    }
+
+    #[test]
+    fn packaged_for_files_rejects_empty_and_unknown_aumid() {
+        let err = packaged_for_files("Microsoft.Windows.Photos_8wekyb3d8bbwe!App", &[]).expect_err("empty file list");
+        assert!(err.to_string().contains("no files"), "{err}");
+        let r = run_contexts(|ctx| try_for_files(ctx, "rustyfiles.test.NoSuchPackage_0000000000000!App", &[std::path::PathBuf::from(r"C:\Windows\win.ini")]));
+        let e = r.expect_err("nothing is installed under this id");
+        assert!(e.starts_with("activation:"), "{e}");
     }
 }
